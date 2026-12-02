@@ -834,6 +834,10 @@ export type StageProgress = {
   timeout?: number;
   findings?: number;
   duration_ms?: number;
+  /** 并行审查：各视角同时跑，前端据此不显示会跳变的 round/total 计数 */
+  concurrent?: boolean;
+  /** 修复回合：合并后达到修复阈值的 findings 条数（fix 视角事件带） */
+  fixable?: number;
   /** activity 阶段：工具名与短目标（文件名 / 命令 / 检索词） */
   tool?: string;
   detail?: string;

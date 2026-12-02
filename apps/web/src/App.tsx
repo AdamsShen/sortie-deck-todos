@@ -1059,11 +1059,16 @@ export default function App() {
         return p.detail ? `${verb} ${p.detail}` : verb;
       }
       const round = `${p.round ?? 1}/${p.total ?? 1}`;
-      if (p.phase === "review_begin") return `${tr("stageReview")} 1/${p.total ?? 1}`;
+      if (p.phase === "review_begin") return `${tr("stageReview")} ${p.total ?? 1} ${tr("stageReviewParallel")}`;
+      // 并行审查：视角同时跑，「第 N/M 轮」会跳变且没有意义，只报总数
       if (p.phase === "review_start")
-        return `${tr("stageReview")} ${round}${p.title ? ` · ${p.title}` : ""}`;
+        return p.concurrent
+          ? `${tr("stageReview")} · ${p.total ?? 1} ${tr("stageReviewParallel")}`
+          : `${tr("stageReview")} ${round}${p.title ? ` · ${p.title}` : ""}`;
       if (p.phase === "review_end")
-        return `${tr("stageReview")} ${round}${p.status === "failed" ? ` · ${tr("stageTimeout")}` : ""}`;
+        return p.concurrent
+          ? `${tr("stageReview")} · ${p.title ?? ""}${p.status === "failed" ? ` · ${tr("stageTimeout")}` : ""}`
+          : `${tr("stageReview")} ${round}${p.status === "failed" ? ` · ${tr("stageTimeout")}` : ""}`;
       if (p.phase === "review_skip") return `${tr("stageReview")} · ${tr("stageDegraded")}`;
       if (p.phase === "stage_end")
         return p.status === "ok" ? "✓" : statusLabel(lang, String(p.status || ""));
