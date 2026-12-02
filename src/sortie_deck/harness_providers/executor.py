@@ -2201,6 +2201,10 @@ class HarnessStageExecutor:
         pack = await mm.bootstrap_context(ini, artifact_paths=artifact_paths) if ini is not None else None
         briefs = await self._artifact_briefs(ctx, mm)
         mcp_servers, mcp_notes = self._mcp_servers(ctx)
+        # 记忆是否在本阶段被整体重写：write_memory_md（压缩）会让 memory.md 前缀全变，
+        # 于是 prompt cache 在前缀处断裂、命中率掉 0。记下这个标记，才能把「缓存抖动」
+        # 与「网关/配置问题」区分开——否则每次都要手工比对 memory.md 的 mtime 与大小。
+        memory_rewritten = self._memory_rewritten(ctx, str(pack.memory_md if pack else ""))
         # 召回单独一个 span：它每阶段一次、还会打远程，是「阶段固定税」里最可疑的一项
         with obs.span(
             "context.rag",
@@ -2216,6 +2220,8 @@ class HarnessStageExecutor:
                     rag_span.set_attribute("sortie.rag_chars", len(rag_brief))
         out: dict[str, Any] = {
             "memory_md": pack.memory_md if pack else "",
+            # 本阶段是否发生过记忆整体重写（缓存命中率掉 0 的常见原因）
+            "memory_rewritten": memory_rewritten,
             "context_files": dict(pack.context_files) if pack else {},
             "artifact_index": list(pack.artifact_index) if pack else [],
             "token_estimate": pack.token_estimate if pack else 0,
@@ -2375,6 +2381,41 @@ class HarnessStageExecutor:
         brief = "Knowledge brief:\n" + "\n".join(lines)
         self._write_rag_cache(cache_path, brief)
         return brief
+
+    @staticmethod
+    def _memory_rewritten(ctx: StageContext, memory_md: str) -> bool:
+        """本次注入的记忆是否与上一阶段不同「整体结构」——即是否被压缩重写过。
+
+        判据：把本次 ``memory_md`` 的 sha256 落到 ``memory/.stage-hash``，
+        与上一次写入的值比较。相同 = 纯追加或无变化（前缀仍稳定）；
+        不同且上次存在 = 被 ``write_memory_md`` 整体重写（前缀断裂）。
+
+        注意：纯 ``append_memory`` 也会改变哈希，但它的变化**在尾部**，不影响前缀。
+        所以这个标记表示的是「记忆内容变了」，不是「前缀一定断了」——它是排查
+        命中率抖动时的线索，不是因果证明。真正的原因是「压缩会重排整份文档」。
+        """
+        data_dir = str(getattr(ctx, "data_dir", "") or "")
+        if not data_dir or not memory_md:
+            return False
+        marker = (
+            Path(data_dir)
+            / "missions"
+            / ctx.initiative_id
+            / "memory"
+            / ".stage-hash"
+        )
+        digest = sha256(memory_md.encode("utf-8", "replace")).hexdigest()
+        try:
+            previous = marker.read_text(encoding="utf-8").strip() if marker.is_file() else ""
+        except OSError:
+            return False
+        rewritten = bool(previous) and previous != digest
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(digest, encoding="utf-8")
+        except OSError:
+            logger.debug("记忆哈希标记写入失败（忽略）: %s", marker)
+        return rewritten
 
     def _rag_cache_path(self, ctx: StageContext, settings: Any) -> Path | None:
         """缓存文件路径：``<data_dir>/missions/<id>/memory/cache/rag-<hash>.json``。

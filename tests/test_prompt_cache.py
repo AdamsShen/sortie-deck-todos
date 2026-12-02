@@ -196,3 +196,50 @@ def test_session_log_picks_newest_files_first(tmp_path):
     rows = store.load_session_log("ini_m", limit_turns=1)
 
     assert rows[0]["prompt_head"].startswith("file")
+
+
+# --- T5 · 记忆重写标记 --------------------------------------------------------
+
+
+def _mem_ctx(tmp_path: Path):
+    from sortie_deck.models import RoleId, StageContext
+
+    return StageContext(
+        initiative_id="ini_mem",
+        thread_id="thr_mem",
+        stage="eng_web",
+        role=RoleId("eng_web"),
+        brief="b",
+        artifact_dir="",
+        data_dir=str(tmp_path / "data"),
+    )
+
+
+def test_memory_rewritten_first_time_is_false(tmp_path):
+    """第一次没有基线可比，不算重写。"""
+    ctx = _mem_ctx(tmp_path)
+
+    assert HarnessStageExecutor._memory_rewritten(ctx, "# mem v1") is False
+
+
+def test_memory_rewritten_detects_change(tmp_path):
+    """同一内容重复出现不算重写；内容变了才标记。"""
+    ctx = _mem_ctx(tmp_path)
+    HarnessStageExecutor._memory_rewritten(ctx, "# mem v1")
+
+    assert HarnessStageExecutor._memory_rewritten(ctx, "# mem v1") is False
+    assert HarnessStageExecutor._memory_rewritten(ctx, "# mem v2") is True
+
+
+def test_memory_rewritten_skips_empty_and_missing_data_dir(tmp_path):
+    """空记忆与无 data_dir 都直接 False（不建标记文件）。"""
+    from sortie_deck.models import RoleId, StageContext
+
+    ctx = _mem_ctx(tmp_path)
+    assert HarnessStageExecutor._memory_rewritten(ctx, "") is False
+
+    no_dir = StageContext(
+        initiative_id="ini_x", thread_id="t", stage="eng_web",
+        role=RoleId("eng_web"), brief="b", artifact_dir="",
+    )
+    assert HarnessStageExecutor._memory_rewritten(no_dir, "# mem") is False
