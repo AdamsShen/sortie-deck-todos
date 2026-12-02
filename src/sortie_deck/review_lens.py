@@ -1048,8 +1048,10 @@ async def run_review_lenses(
             scope_source=scope.source,
         )
         prompt = build_lens_prompt(lens, index, total, scope, disallowed_tools or [])
-        run_started = time.monotonic()
         async with sem:
+            # 计时必须在拿到并发额度之后：否则 duration_ms 会把排队等待算成「审查耗时」，
+            # 并发下的耗时对比会完全失真（串行组曾出现 3 视角之和 > 总时长）
+            run_started = time.monotonic()
             await _notify_progress(
                 on_progress,
                 {
