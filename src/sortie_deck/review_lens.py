@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -34,6 +35,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from sortie_deck import observability as obs
 from sortie_deck.models import ENG_BUILD_STAGES, StageContext, role_key, utc_now
 
 logger = logging.getLogger(__name__)
@@ -1061,38 +1063,59 @@ async def run_review_lenses(
                     "concurrent": True,
                 },
             )
-            try:
-                reply = await asyncio.wait_for(send_turn(prompt), timeout=timeout)
-            except TimeoutError:
-                run.error = f"timeout after {timeout:.0f}s"
-                logger.warning(
-                    "自审视角超时（不影响其它视角）: initiative=%s stage=%s lens=%s timeout=%.0fs",
-                    ctx.initiative_id,
-                    ctx.stage,
-                    lens.name,
-                    timeout,
-                )
-            except Exception as exc:  # noqa: BLE001 — 单视角失败不打断阶段
-                run.error = str(exc)[:300]
-                logger.warning(
-                    "自审视角异常: initiative=%s stage=%s lens=%s",
-                    ctx.initiative_id,
-                    ctx.stage,
-                    lens.name,
-                    exc_info=True,
-                )
-            else:
-                run.session_id = str(getattr(reply, "session_id", "") or "")
-                run.native_id = str(getattr(reply, "native_id", "") or "")
-                text = str(getattr(reply, "text", "") or "")
-                run.reply_chars = len(text)
-                status, findings, reviewed, summary = parse_review_reply(text)
-                run.status = status
-                run.findings = findings
-                run.reviewed = reviewed
-                run.summary = summary
-                if status == LensStatus.UNPARSED:
-                    run.error = "回复缺少 ```review 协议块"
+            # 每个视角一个 span：并行后「自审花了多久」必须能拆到视角粒度，
+            # 否则改完无法判断是并发没生效还是某个视角本身慢
+            with obs.span(
+                "review.lens",
+                **{
+                    "sortie.initiative_id": ctx.initiative_id,
+                    "sortie.stage": ctx.stage,
+                    "sortie.harness": harness,
+                    "sortie.lens": lens.name,
+                    "sortie.parallel": bool(parallel_limit > 1),
+                    "sortie.prompt_chars": len(prompt),
+                },
+            ) as lens_span:
+                try:
+                    reply = await asyncio.wait_for(send_turn(prompt), timeout=timeout)
+                except TimeoutError:
+                    run.error = f"timeout after {timeout:.0f}s"
+                    obs.mark_failure(lens_span, f"timeout after {timeout:.0f}s")
+                    logger.warning(
+                        "自审视角超时（不影响其它视角）: initiative=%s stage=%s lens=%s timeout=%.0fs",
+                        ctx.initiative_id,
+                        ctx.stage,
+                        lens.name,
+                        timeout,
+                    )
+                except Exception as exc:  # noqa: BLE001 — 单视角失败不打断阶段
+                    run.error = str(exc)[:300]
+                    obs.mark_failure(lens_span, f"{type(exc).__name__}: {exc}")
+                    logger.warning(
+                        "自审视角异常: initiative=%s stage=%s lens=%s",
+                        ctx.initiative_id,
+                        ctx.stage,
+                        lens.name,
+                        exc_info=True,
+                    )
+                else:
+                    run.session_id = str(getattr(reply, "session_id", "") or "")
+                    run.native_id = str(getattr(reply, "native_id", "") or "")
+                    text = str(getattr(reply, "text", "") or "")
+                    run.reply_chars = len(text)
+                    status, findings, reviewed, summary = parse_review_reply(text)
+                    run.status = status
+                    run.findings = findings
+                    run.reviewed = reviewed
+                    run.summary = summary
+                    if status == LensStatus.UNPARSED:
+                        run.error = "回复缺少 ```review 协议块"
+                        obs.mark_failure(lens_span, "回复缺少 review 协议块")
+                if lens_span is not None:
+                    with contextlib.suppress(Exception):
+                        lens_span.set_attribute("sortie.status", run.status.value)
+                        lens_span.set_attribute("sortie.findings", len(run.findings))
+                        lens_span.set_attribute("sortie.reply_chars", run.reply_chars)
         run.ended_at = utc_now().isoformat()
         run.duration_ms = int((time.monotonic() - run_started) * 1000)
         _append_run_log(log, run)

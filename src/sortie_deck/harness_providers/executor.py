@@ -14,6 +14,7 @@ from the pipeline state). This executor:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -24,6 +25,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from sortie_deck import observability as obs
 from sortie_deck.models import (
     CODING_ROLE_VALUES,
     ENG_BUILD_STAGES,
@@ -1280,7 +1282,24 @@ class HarnessStageExecutor:
                 artifact_dir.mkdir(parents=True, exist_ok=True)
                 extra_dirs = [str(artifact_dir)]
 
-        pack = await self._build_context_pack(ctx)
+        # context pack 每阶段全量重建（读 memory / 全部 context 文件 / 召回），
+        # 是「阶段固定税」，单独成 span 才能在瀑布图里和主体回合区分开
+        with obs.span(
+            "context.pack",
+            **{
+                "sortie.initiative_id": ctx.initiative_id,
+                "sortie.stage": ctx.stage,
+            },
+        ) as pack_span:
+            pack = await self._build_context_pack(ctx)
+            if pack_span is not None:
+                with contextlib.suppress(Exception):
+                    pack_span.set_attribute(
+                        "sortie.prompt_tokens", int(pack.get("token_estimate") or 0)
+                    )
+                    pack_span.set_attribute(
+                        "sortie.artifact_briefs", len(pack.get("briefs") or {})
+                    )
         prompt = self._build_prompt(
             ctx,
             cwd,
@@ -2182,12 +2201,25 @@ class HarnessStageExecutor:
         pack = await mm.bootstrap_context(ini, artifact_paths=artifact_paths) if ini is not None else None
         briefs = await self._artifact_briefs(ctx, mm)
         mcp_servers, mcp_notes = self._mcp_servers(ctx)
+        # 召回单独一个 span：它每阶段一次、还会打远程，是「阶段固定税」里最可疑的一项
+        with obs.span(
+            "context.rag",
+            **{
+                "sortie.initiative_id": ctx.initiative_id,
+                "sortie.stage": ctx.stage,
+            },
+        ) as rag_span:
+            rag_brief = await self._rag_brief(ctx)
+            if rag_span is not None:
+                with contextlib.suppress(Exception):
+                    rag_span.set_attribute("sortie.rag_hit", bool(rag_brief))
+                    rag_span.set_attribute("sortie.rag_chars", len(rag_brief))
         out: dict[str, Any] = {
             "memory_md": pack.memory_md if pack else "",
             "context_files": dict(pack.context_files) if pack else {},
             "artifact_index": list(pack.artifact_index) if pack else [],
             "token_estimate": pack.token_estimate if pack else 0,
-            "rag_brief": await self._rag_brief(ctx),
+            "rag_brief": rag_brief,
             # 上游产物「摘要 + 路径」清单（空 dict 表示走旧的全量注入分支）
             "briefs": briefs,
             # 本阶段实际挂载的 MCP（strict 关闭时为空，由 SDK 按 setting_sources 全量加载）
