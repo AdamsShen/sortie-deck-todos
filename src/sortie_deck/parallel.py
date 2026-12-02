@@ -1,4 +1,13 @@
-"""Parallel wave helpers — branch chains with fan-out / fan-in."""
+"""Parallel wave helpers — branch chains with fan-out / fan-in.
+
+**执行模型是波次（wave），不是 DAG 就绪调度。** 2026-12-02 评估后决定不做
+DAG 调度：多数 stage 是真实数据依赖，去掉虚假依赖后仍是一条链，收益上限
+约 20%~30% 且只对 standard/complex 档成立；风险集中在 state 并发合并与
+checkpoint 语义。决策记录见 ``docs/plans/2026-12-02-任务链路加速架构优化.md``
+第 4 节 B。
+
+因此 ``depends_on`` 只是给 UI / inspect 用的图元数据，**运行时不消费**。
+要改这条结论，先读上面那份决策记录，别直接从 depends_on 起手。"""
 
 from __future__ import annotations
 
@@ -179,6 +188,10 @@ def attach_depends_on(stages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Derive explicit depends_on edges from linear + branch structure.
 
     Planner / UI treat this as the graph truth; runtime still uses waves for execution.
+
+    注意推导方向是反的：这里是**由波次结构反推依赖**给 UI 看，而不是由依赖决定
+    调度。运行时真正的并发单位是 ``collapse_to_waves`` 折叠出的波次。2026-12-02
+    已决定不做 DAG 就绪调度（理由见模块 docstring 与方案文档 4.B）。
     """
     out = [dict(s) for s in stages]
     waves = collapse_to_waves(out)
