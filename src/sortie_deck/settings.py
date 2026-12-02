@@ -442,6 +442,10 @@ class Settings(BaseSettings):
     # 阶段入口 RAG 召回的上限（秒）：知识库是增强项，graph 模式单次可达数十秒，
     # 超时即降级为空 brief，绝不能让检索拖住整个阶段执行
     harness_rag_timeout_seconds: float = 5.0
+    # RAG brief 落盘缓存的 TTL（秒）；0 = 不缓存。同一任务的相邻阶段常重复召回
+    # 同一批知识，而这是每阶段一次的网络往返。键含 (initiative_id, stage, brief)，
+    # 不会跨任务串味；只在成功且非空时写盘，失败不会被记住。
+    rag_cache_ttl_seconds: float = 1800.0
     # Chat bridges
     slack_signing_secret: str | None = None
     feishu_verification_token: str | None = None

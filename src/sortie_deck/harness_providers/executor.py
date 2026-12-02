@@ -2319,11 +2319,25 @@ class HarnessStageExecutor:
 
         放到线程池并设超时上限：WeKnora graph 模式单次检索实测可达 35s 且是同步 HTTP，
         直接在事件循环里调用会卡住整个 API 进程；超时/失败一律降级为空 brief。
+
+        结果按 ``(initiative_id, stage, brief)`` 落盘缓存：同一任务的相邻阶段常重复
+        召回同一批知识，而这是每阶段一次的网络往返。只在**成功且非空**时写盘——
+        记住一次失败会让整个任务再也拿不到知识。
         """
         from sortie_deck.knowledge_gateway import gateway_from_settings
         from sortie_deck.settings import settings
 
         limit = float(getattr(settings, "harness_rag_timeout_seconds", 5.0) or 5.0)
+        cache_path = self._rag_cache_path(ctx, settings)
+        cached = self._read_rag_cache(cache_path, float(getattr(settings, "rag_cache_ttl_seconds", 1800) or 0))
+        if cached is not None:
+            logger.info(
+                "RAG 命中缓存: initiative=%s stage=%s chars=%d",
+                ctx.initiative_id,
+                ctx.stage,
+                len(cached),
+            )
+            return cached
         try:
             gateway = gateway_from_settings(settings)
             # Mission namespace first (this requirement's knowledge), then global.
@@ -2358,7 +2372,55 @@ class HarnessStageExecutor:
         for h in hits:
             marker = "mission" if (h.meta or {}).get("mission") else h.source
             lines.append(f"- [{marker}] {h.title}: {h.content[:300]}")
-        return "Knowledge brief:\n" + "\n".join(lines)
+        brief = "Knowledge brief:\n" + "\n".join(lines)
+        self._write_rag_cache(cache_path, brief)
+        return brief
+
+    def _rag_cache_path(self, ctx: StageContext, settings: Any) -> Path | None:
+        """缓存文件路径：``<data_dir>/missions/<id>/memory/cache/rag-<hash>.json``。
+
+        键含 brief 的哈希：查询串是 ``f"{brief} {stage}"``，brief 变了结果就该变。
+        ``data_dir`` 缺失（单测）时返回 None，调用方退化为不缓存。
+        """
+        data_dir = str(getattr(ctx, "data_dir", "") or "")
+        if not data_dir:
+            return None
+        key = sha256(
+            f"{ctx.initiative_id}|{ctx.stage}|{ctx.brief}".encode("utf-8", "replace")
+        ).hexdigest()[:16]
+        return Path(data_dir) / "missions" / ctx.initiative_id / "memory" / "cache" / f"rag-{key}.json"
+
+    @staticmethod
+    def _read_rag_cache(path: Path | None, ttl: float) -> str | None:
+        """读缓存；文件缺失/损坏/超 TTL 都返回 None（调用方会重新召回）。"""
+        if path is None or ttl <= 0 or not path.is_file():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                return None
+            if ttl > 0 and time.time() - float(payload.get("at") or 0) > ttl:
+                return None
+            brief = payload.get("brief")
+            return brief if isinstance(brief, str) and brief else None
+        except (OSError, ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def _write_rag_cache(path: Path | None, brief: str) -> None:
+        """写缓存；任何 IO 失败只告警，不影响阶段（缓存是纯增强）。"""
+        if path is None or not brief:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(
+                json.dumps({"at": time.time(), "brief": brief}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp.replace(path)
+        except OSError:
+            logger.warning("RAG 缓存写入失败（忽略）: %s", path)
 
     def _build_prompt(
         self,
@@ -2402,20 +2464,65 @@ class HarnessStageExecutor:
                     else "this stage has no contract artifact — do not write stage documents there."
                 )
                 location_line += f"\nContract artifacts dir: `{artifact_dir}` — {write_hint}"
-        sections: list[str] = [
+        # 段序按「稳定 → 易变」排列（见 docs/plans/2026-12-02-C-Prompt缓存可执行计划.md T2）：
+        # 厂商的 prompt cache 是前缀匹配，稳定内容放前面才可能命中；易变内容
+        # （产物摘要 / RAG / 记忆 / 本任务 brief）必须集中在尾部。
+        # 注意结尾仍保留 SCOPE_GUARD 的精简版——模型对结尾指令最敏感，
+        # 完整版前移是为了缓存，精简版留在最后是为了约束力，两者不能合并。
+        stable: list[str] = [
             ctx.persona or f"You are the {ctx.role} agent in Sortie Deck.",
             (
                 "You are running inside a Sortie Deck mission. Complete THIS stage and "
                 "produce the stage artifact. Do not ask the user questions — decide and act."
             ),
             f"Stage: `{ctx.stage}` — Role: `{getattr(ctx.role, 'value', ctx.role)}`",
-            location_line,
-            f"Human instruction: {ctx.human_instruction or 'none'}",
-            f"Mission brief:\n{ctx.brief}",
         ]
+        # 控制平面协议：按可用落点变化，但同航线内稳定
+        stable.append(_control_protocol(ctx))
+        # 边界硬限制（完整版）：放到稳定区，结尾另有精简版
+        own_contract = _contract_names(ctx.stage)
+        scope_guard = _SCOPE_GUARD.format(
+            own="、".join(f"`{n}`" for n in own_contract) or "(none)",
+            others="、".join(
+                f"`{n}`" for n in sorted(_all_contract_names() - set(own_contract))
+            )
+            or "(none)",
+        )
+        stable.append(scope_guard)
+        # 纯常量协议段：开关决定是否注入，内容本身不随任务变化
+        if ctx.stage == "intake":
+            # 集结只做需求收敛：这段写死唯一产出与轮次目标，防止它去产 PRD
+            stable.append(_INTAKE_SPEC)
+        # In-loop 元工具协议说明：教模型"缺能力时如何申请"（search 召回候选 → pick 上浮）。
+        # 意图经 StageResult.meta 透传，本段只是说明书；关闭开关时不注入。
+        if _toolkit_search_enabled():
+            stable.append(_TOOLKIT_META_PROTOCOL)
+        if _memory_tools_enabled():
+            stable.append(_MEMORY_META_PROTOCOL)
+        # 子代理委派指引：只在池非空时注入（关闭开关 / 无只读能力时完全不出现在 prompt 里）
+        subagent_guidance = str((pack.get("subagents") or {}).get("guidance") or "")
+        if subagent_guidance.strip():
+            stable.append(subagent_guidance)
+        # 小群讨论协议只在编排层确实提供了 host 时注入（否则模型声明了也兑现不了）
+        if with_subroom:
+            stable.append(_SUBROOM_PROTOCOL)
+        # QA 阶段额外要求结论块：否则图无法区分"测试通过"与"需要打回"
+        if _is_qa_stage(ctx.stage):
+            stable.append(_QA_PROTOCOL)
+            # 用例边界与 runner 是否存在无关：没有 runner 也不许自造用例
+            stable.append(_QA_CASE_BOUNDARY)
+            # runner 注入成功才给硬约束，否则模型以为有脚本可跑
+            if (workspace / "scripts" / "qa_browser_runner.mjs").is_file():
+                stable.append(_QA_BROWSER_RUNNER)
+        # 返工阶段（上游已有 QA 报告）：只许回归失败用例，禁止顺手全量重测
+        if ctx.stage in ENG_BUILD_STAGES and "test_report.json" in (ctx.upstream_artifacts or {}):
+            stable.append(_REWORK_BOUNDARY)
+
+        # --- 以下为易变区：每阶段/每任务都会变，放尾部才不破坏前缀 ---
+        volatile: list[str] = [location_line]
         if not doc_stage:
             # 沙箱默认只允许写 cwd + add-dir；全局安装会被拒且会污染同容器其他任务
-            sections.append(
+            volatile.append(
                 "Dependency boundary: install project dependencies inside the workspace "
                 f"(`{workspace}/node_modules`, `{workspace}/.venv`). Global installs "
                 "(`npm i -g`, `apt-get`, writing `/usr/local`) are blocked by the sandbox and "
@@ -2424,7 +2531,7 @@ class HarnessStageExecutor:
             )
         if ctx.disallowed_tools:
             # 显式告知工具禁用：否则 agent 会先尝试 Bash 撞一次拒绝再放弃，白烧回合。
-            sections.append(
+            volatile.append(
                 "Tool policy for this stage: "
                 f"{', '.join(ctx.disallowed_tools)} is NOT available. "
                 "Do not verify code by executing it here — this stage only produces the "
@@ -2432,17 +2539,21 @@ class HarnessStageExecutor:
             )
         if ctx.tools_allowed:
             # 契约白名单：让模型知道能力边界，避免尝试未挂载的 MCP / skill。
-            sections.append(
+            volatile.append(
                 "Tool allowlist for this role: only these toolkit items are available — "
                 f"{', '.join(ctx.tools_allowed)}. Do not attempt to load or call anything else."
             )
-        if ctx.stage == "intake":
-            # 集结只做需求收敛：这段写死唯一产出与轮次目标，防止它去产 PRD
-            sections.append(_INTAKE_SPEC)
+        # 计划 → 清单 → 逐项验证：技术方案阶段产清单，编码/自测阶段执行清单
+        plan_section = _checklist_plan_section(ctx.stage)
+        if plan_section:
+            volatile.append(plan_section)
+        exec_section = _checklist_exec_section(ctx, workspace)
+        if exec_section:
+            volatile.append(exec_section)
         if briefs:
             from sortie_deck.artifact_summary import render_artifact_briefs
 
-            sections.append(
+            volatile.append(
                 "Upstream artifacts（权威副本已镜像到阶段目录内，只给摘要与路径；"
                 "需要细节时用 Read 打开对应路径，不要凭文件名猜内容；"
                 "workspace 其他位置的同名文件是遗留物，禁止作为依据）:\n"
@@ -2452,13 +2563,13 @@ class HarnessStageExecutor:
             )
         else:
             # 回退分支：摘要开关关闭 / 无上游产物 / 摘要构建失败时保持旧行为
-            sections.append(f"Upstream PRD:\n{prd}")
+            volatile.append(f"Upstream PRD:\n{prd}")
         memory_md = str(pack.get("memory_md") or "")
         if memory_md.strip():
-            sections.append(f"Rolling mission memory (from bound files):\n{memory_md.strip()}")
+            volatile.append(f"Rolling mission memory (from bound files):\n{memory_md.strip()}")
         context_files = pack.get("context_files") or {}
         for name, content in context_files.items():
-            sections.append(f"Bound file `{name}`:\n{content.strip()[:6000]}")
+            volatile.append(f"Bound file `{name}`:\n{content.strip()[:6000]}")
         # 任务输入快照：只列路径与元数据，正文让 agent 按需 Read（动态加载）
         inputs = list(getattr(ctx, "inputs", []) or [])
         if inputs:
@@ -2466,72 +2577,56 @@ class HarnessStageExecutor:
 
             index_block = render_input_index(inputs)
             if index_block:
-                sections.append(index_block)
+                volatile.append(index_block)
         rag = str(pack.get("rag_brief") or "")
         if rag:
-            sections.append(rag)
+            volatile.append(rag)
         if ctx.memory_brief:
-            sections.append(f"Layered memory brief:\n{ctx.memory_brief}")
+            volatile.append(f"Layered memory brief:\n{ctx.memory_brief}")
         if ctx.toolkit_brief:
-            sections.append(ctx.toolkit_brief)
-        # In-loop 元工具协议说明：教模型"缺能力时如何申请"（search 召回候选 → pick 上浮）。
-        # 意图经 StageResult.meta 透传，本段只是说明书；关闭开关时不注入。
-        if _toolkit_search_enabled():
-            sections.append(_TOOLKIT_META_PROTOCOL)
-        if _memory_tools_enabled():
-            sections.append(_MEMORY_META_PROTOCOL)
-        # 子代理委派指引：只在池非空时注入（关闭开关 / 无只读能力时完全不出现在 prompt 里）
-        subagent_guidance = str((pack.get("subagents") or {}).get("guidance") or "")
-        if subagent_guidance.strip():
-            sections.append(subagent_guidance)
-        # 小群讨论协议只在编排层确实提供了 host 时注入（否则模型声明了也兑现不了）
-        if with_subroom:
-            sections.append(_SUBROOM_PROTOCOL)
-        # 计划 → 清单 → 逐项验证：技术方案阶段产清单，编码/自测阶段执行清单
-        plan_section = _checklist_plan_section(ctx.stage)
-        if plan_section:
-            sections.append(plan_section)
-        exec_section = _checklist_exec_section(ctx, workspace)
-        if exec_section:
-            sections.append(exec_section)
-        # 控制平面协议始终注入：即使没有可交接目标，升级真人仍是 agent 的兜底能力
-        sections.append(_control_protocol(ctx))
-        # QA 阶段额外要求结论块：否则图无法区分"测试通过"与"需要打回"
-        if _is_qa_stage(ctx.stage):
-            sections.append(_QA_PROTOCOL)
-            # 用例边界与 runner 是否存在无关：没有 runner 也不许自造用例
-            sections.append(_QA_CASE_BOUNDARY)
-            # runner 注入成功才给硬约束，否则模型以为有脚本可跑
-            if (workspace / "scripts" / "qa_browser_runner.mjs").is_file():
-                sections.append(_QA_BROWSER_RUNNER)
-        # 返工阶段（上游已有 QA 报告）：只许回归失败用例，禁止顺手全量重测
-        if ctx.stage in ENG_BUILD_STAGES and "test_report.json" in (ctx.upstream_artifacts or {}):
-            sections.append(_REWORK_BOUNDARY)
+            volatile.append(ctx.toolkit_brief)
         if repo_section:
-            sections.append(repo_section.strip())
+            volatile.append(repo_section.strip())
         artifact_index = list(pack.get("artifact_index") or [])
         # briefs 已覆盖上游产物时不再列全量索引：索引对「找产物」有用，
         # 但在已有摘要+路径的阶段属于重复信息，白白占预算
         if artifact_index and not briefs:
-            sections.append(
+            volatile.append(
                 "Mission artifact index:\n" + "\n".join(f"- `{p}`" for p in artifact_index[:20])
             )
-        # 边界硬限制放最后：模型对结尾指令最敏感，越界产他阶段文件是最贵的错误
-        own_contract = _contract_names(ctx.stage)
-        sections.append(
-            _SCOPE_GUARD.format(
-                own="、".join(f"`{n}`" for n in own_contract) or "(none)",
-                others="、".join(
-                    f"`{n}`" for n in sorted(_all_contract_names() - set(own_contract))
-                )
-                or "(none)",
-            )
-        )
-        sections.append(
+        # 本任务的身份与诉求：同任务跨阶段稳定，跨任务变化 —— 放在易变区前部
+        volatile.append(f"Human instruction: {ctx.human_instruction or 'none'}")
+        volatile.append(f"Mission brief:\n{ctx.brief}")
+
+        # 结尾：精简版边界约束（完整版已在稳定区），保证「模型对结尾最敏感」不失效
+        tail = [
+            "Scope reminder (hard limit): do not create files that belong to other stages; "
+            f"this stage writes ONLY {', '.join(f'`{n}`' for n in own_contract) or '(no contract file)'}.",
             "Output contract: finish with a markdown section titled `## Result` summarising "
-            "what this stage produced (files written, decisions, next step)."
+            "what this stage produced (files written, decisions, next step).",
+        ]
+        sections = stable + volatile + tail
+        prompt = "\n\n".join(s for s in sections if s and s.strip())
+        self._log_prefix_stability(ctx, stable, prompt)
+        return prompt
+
+    @staticmethod
+    def _log_prefix_stability(ctx: StageContext, stable: list[str], prompt: str) -> None:
+        """记一条前缀占比：稳定区占整个 prompt 的比例越高，缓存命中越划算。
+
+        只打 debug：这是给「缓存到底有没有意义」提供依据的观测，不该进 info 日志。
+        """
+        if not prompt:
+            return
+        stable_len = len("\n\n".join(s for s in stable if s and s.strip()))
+        logger.debug(
+            "prompt 前缀: initiative=%s stage=%s stable=%d total=%d ratio=%.2f",
+            ctx.initiative_id,
+            ctx.stage,
+            stable_len,
+            len(prompt),
+            stable_len / len(prompt),
         )
-        return "\n\n".join(s for s in sections if s and s.strip())
 
     # --- artifacts ------------------------------------------------------------------
 

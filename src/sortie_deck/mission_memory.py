@@ -34,6 +34,10 @@ _COORDINATOR_ROLES = frozenset({"product", "ops"})
 # Rough token estimate: ~4 chars per token for mixed CJK/latin text.
 _CHARS_PER_TOKEN = 4
 
+# 读会话日志时只取每个文件末尾这么多字节：单轮 jsonl 约 4~5KB（prompt_head 2000 +
+# reply_head 2000），64KB 足够覆盖十几轮，而 4239 个文件全量读是 17MB。
+_SESSION_TAIL_BYTES = 64 * 1024
+
 _SESSION_ID_RE = re.compile(r"[^A-Za-z0-9_-]")
 # Context filenames keep dots (``prd.md``); session ids never do.
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
@@ -180,19 +184,72 @@ class MissionMemoryStore:
     def load_session_log(
         self, initiative_id: str, *, limit_turns: int = 20
     ) -> list[dict[str, Any]]:
+        """读最近的会话轮次；只解析每个 jsonl 的**尾部**，不全量读。
+
+        实测某个 mission 的 ``memory/sessions`` 有 4239 个文件 / 17MB，而这里每个
+        阶段都要调一次、最后只留 ``limit_turns`` 条——全量读是纯浪费。改为：
+        按文件大小倒序，从最新的文件开始，只读末尾 ``_SESSION_TAIL_BYTES``，
+        凑够条数就停。
+
+        为什么不用索引文件：索引要跟着每次 ``record_turn`` 更新，多一处并发写和
+        损坏回退；文件尾部定长读足够快，且天然容忍并行写。
+        """
         sdir = self.sessions_dir(initiative_id)
         if not sdir.exists():
             return []
+        try:
+            files = [p for p in sdir.glob("*.jsonl") if p.is_file()]
+        except OSError:
+            return []
+        # 新文件通常更大也更近；按 mtime 倒序更准（覆盖被重写的情况）
+        try:
+            files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            files.sort(reverse=True)
+
         rows: list[dict[str, Any]] = []
-        for path in sorted(sdir.glob("*.jsonl")):
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = line.strip()
-                if line.startswith("{"):
-                    try:
-                        rows.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
+        for path in files:
+            if len(rows) >= limit_turns:
+                break
+            rows[:0] = self._read_tail_turns(path, limit_turns - len(rows))
         return rows[-limit_turns:]
+
+    @staticmethod
+    def _read_tail_turns(path: Path, want: int) -> list[dict[str, Any]]:
+        """读单个 jsonl 末尾的若干行并解析；解析失败的行跳过。
+
+        文件可能正在被追加（``record_turn`` 用 ``open("a")``），尾部读到半行是
+        正常现象——``json.loads`` 失败即丢弃，不回退全量。
+        """
+        if want <= 0:
+            return []
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return []
+        start = max(0, size - _SESSION_TAIL_BYTES)
+        try:
+            with path.open("rb") as handle:
+                if start:
+                    handle.seek(start)
+                chunk = handle.read()
+        except OSError:
+            return []
+        lines = chunk.decode("utf-8", errors="replace").splitlines()
+        # 从尾部往前取 want 条可解析的行（start > 0 时首行可能是半行）
+        picked: list[dict[str, Any]] = []
+        for line in reversed(lines):
+            text = line.strip()
+            if not text.startswith("{"):
+                continue
+            try:
+                picked.append(json.loads(text))
+            except json.JSONDecodeError:
+                continue
+            if len(picked) >= want:
+                break
+        picked.reverse()
+        return picked
 
     # --- bootstrap / budget ------------------------------------------------------
 

@@ -51,6 +51,42 @@ def _activity_detail(payload: dict[str, Any]) -> str:
     return ""
 
 
+def _cache_usage(model_usage: Any) -> dict[str, Any]:
+    """从 ``ResultMessage.model_usage`` 汇总 prompt cache 命中量。
+
+    输入是 ``{model: ModelUsage}``，字段是 camelCase（SDK 原样透传 CLI 的
+    ``modelUsage``）：``inputTokens`` / ``cacheReadInputTokens`` /
+    ``cacheCreationInputTokens``。按模型累加，返回：
+
+    ``{"read": int, "creation": int, "input": int, "hit_rate": float}``
+
+    ``hit_rate`` = read / (read + input)，``input`` 不含缓存读取部分。全为 0
+    （老 SDK / 网关不返回该字段）时返回空 dict，调用方据此跳过整段观测。
+    """
+    if not isinstance(model_usage, dict) or not model_usage:
+        return {}
+    read = creation = plain = 0
+    for row in model_usage.values():
+        if not isinstance(row, dict):
+            continue
+        try:
+            read += int(row.get("cacheReadInputTokens") or 0)
+            creation += int(row.get("cacheCreationInputTokens") or 0)
+            plain += int(row.get("inputTokens") or 0)
+        except (TypeError, ValueError):
+            continue
+    if not (read or creation or plain):
+        return {}
+    total = read + plain
+    return {
+        "read": read,
+        "creation": creation,
+        "input": plain,
+        # 分母为 0 说明这一轮压根没走输入（例如纯工具调用），记 0 而不是 1
+        "hit_rate": (read / total) if total else 0.0,
+    }
+
+
 def _agent_definitions(subagents: dict[str, Any], disallowed: list[str]) -> dict[str, Any]:
     """把编排层的 canonical 子代理计划渲染成 SDK ``AgentDefinition`` 映射。
 
@@ -389,6 +425,20 @@ class ClaudeCodeProvider:
                         "stop_reason": getattr(message, "stop_reason", None),
                     }
                 )
+                # prompt cache 命中量：SDK 不透传 cache_control（system_prompt 只接受
+                # str/preset/custom/file），所以「有没有命中」只能靠命中后的 usage 反推。
+                # 网关是否支持缓存也是未知项，这个指标就是判断依据。
+                cache = _cache_usage(getattr(message, "model_usage", None))
+                if cache:
+                    context_meta["cache"] = cache
+                    logger.info(
+                        "prompt cache: session=%s read=%d creation=%d input=%d hit=%.0f%%",
+                        session.id,
+                        cache["read"],
+                        cache["creation"],
+                        cache["input"],
+                        cache["hit_rate"] * 100,
+                    )
             elif isinstance(message, SystemMessage):
                 subtype = str(getattr(message, "subtype", "") or "")
                 # init 事件带本次会话的工具清单：据此判断委派能力位是否真的开着，
