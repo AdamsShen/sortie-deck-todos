@@ -258,8 +258,12 @@ class Settings(BaseSettings):
     review_lens_timeout_by_harness: str = (
         "claude_code=900,codex=900,cursor=900,opencode=900,dsh=900,mock=30"
     )
-    # 自审熔断：任一轮超时后最多再补一轮，其余轮次标 skipped（不再各等一个超时窗口）
-    review_lens_circuit_breaker: bool = True
+    # 同时运行的审查视角数上限。每个视角都是一次独立 provider 会话（claude 一个 CLI
+    # 进程、dsh 一个 runtime 约 95MB），5 个并发有打爆内存与限流的风险，默认 3。
+    review_parallel_limit: int = 3
+    # 合并去重后的 findings 达到该级别才触发「修复回合」（blocking/major/minor）。
+    # 只报 minor 时不值得再开一次会话，记为 findings 即可。
+    review_fix_min_severity: str = "major"
     # 仍有 blocking 发现时的处理：hitl（默认，转人工门禁）/ fail / ignore
     review_blocking_policy: str = "hitl"
     # --- 自适应自审：先判任务复杂度，再决定跑不跑 / 跑几轮 -----------------------

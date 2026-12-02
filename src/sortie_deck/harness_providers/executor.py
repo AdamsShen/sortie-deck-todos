@@ -912,6 +912,17 @@ def _review_disallowed_tools() -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
+def _review_fix_disallowed_tools(review_banned: list[str]) -> list[str]:
+    """修复回合要改代码，所以只保留「只读检索类」禁用，写工具一律放开。
+
+    自审轮的 ``review_disallowed_tools`` 默认是 ``Read,Bash,Grep,Glob``——那是
+    为了逼模型只看 diff、别逐文件读；但修复必须能 Edit/Write，也常需要 Bash 跑
+    测试验证。这里只沿用其中真正只读的那几项。
+    """
+    readonly = {"Read", "Grep", "Glob"}
+    return [name for name in review_banned if name in readonly]
+
+
 def _merge_disallowed(pack: dict[str, Any], extra: list[str]) -> dict[str, Any]:
     """把自审禁用工具并进阶段 pack：去重、不改原 dict（主体回合的 pack 要复用）。"""
     if not extra:
@@ -1692,6 +1703,7 @@ class HarnessStageExecutor:
         「这一阶段没有 review」却不知道是没开还是被跳过。
         """
         from sortie_deck.review_lens import (
+            build_fix_prompt,
             build_scope,
             build_skipped_log,
             clip_diff,
@@ -1802,8 +1814,9 @@ class HarnessStageExecutor:
 
         # 预算压缩：主体回合可能已经吃掉大半阶段预算，自审必须给收尾留余量。
         # 压不下来就整段跳过——不能让增强项把阶段顶成超时失败。
+        # 并行后墙钟 ≈ 一个视角 + 一次修复，所以按「并行单元数」而不是视角数切预算。
         original_timeout = float(getattr(cfg, "timeout", 0.0) or 0.0)
-        budgeted = _review_timeout_within_budget(ctx, started, original_timeout, cfg.rounds)
+        budgeted = _review_timeout_within_budget(ctx, started, original_timeout, 2)
         if budgeted is None:
             logger.warning(
                 "自审跳过（阶段剩余预算不足）: initiative=%s stage=%s elapsed=%.0fs budget=%.0fs",
@@ -1848,6 +1861,11 @@ class HarnessStageExecutor:
         review_banned = _review_disallowed_tools()
         # 自审轮不供给子代理：自审本身已占阶段耗时的 68%，再嵌套委派会让成本无法归因
         review_pack = {**_merge_disallowed(pack, review_banned), "subagents": {}}
+        # 修复回合要能改代码：只保留 Read/Bash 这类只读禁用，放开写工具
+        fix_pack = {
+            **_merge_disallowed(pack, _review_fix_disallowed_tools(review_banned)),
+            "subagents": {},
+        }
         if review_banned:
             logger.info(
                 "自审禁用工具: initiative=%s stage=%s tools=%s",
@@ -1892,9 +1910,10 @@ class HarnessStageExecutor:
         turn_no = 0
 
         async def send(prompt: str) -> Any:
-            """每轮落在独立 provider 会话上（会话隔离）；建会话失败回落阶段会话。"""
+            """每个视角落在独立 provider 会话上（并发安全）；建会话失败回落阶段会话。"""
             nonlocal turn_no
             turn_no += 1
+            round_no = turn_no
             review_session = None
             try:
                 review_session = await provider.start_session(
@@ -1902,7 +1921,7 @@ class HarnessStageExecutor:
                     stage=ctx.stage,
                     meta={
                         "role": str(getattr(ctx.role, "value", ctx.role)),
-                        "review_round": turn_no,
+                        "review_round": round_no,
                     },
                 )
             except Exception:  # noqa: BLE001 — 隔离是优化项，建不出来就用阶段会话
@@ -1910,7 +1929,7 @@ class HarnessStageExecutor:
                     "自审独立会话创建失败，回落阶段会话: initiative=%s stage=%s round=%d",
                     ctx.initiative_id,
                     ctx.stage,
-                    turn_no,
+                    round_no,
                     exc_info=True,
                 )
             return await _send_turn(
@@ -1919,6 +1938,40 @@ class HarnessStageExecutor:
                 prompt,
                 cwd=cwd,
                 pack=review_pack,
+                extra_dirs=extra_dirs,
+                on_activity=_activity_callback(ctx),
+            )
+
+        async def fix_turn(findings: list[Any], current_scope: Any) -> Any:
+            """修复回合：合并后的 findings 交给一个新会话修一次。
+
+            与审查轮的区别只有两条：允许改代码、prompt 里给的是去重后的问题清单
+            而不是审查视角。修复结果不影响 verdict（verdict 由审查结论决定）。
+            """
+            fix_session = None
+            try:
+                fix_session = await provider.start_session(
+                    initiative_id=ctx.initiative_id,
+                    stage=ctx.stage,
+                    meta={
+                        "role": str(getattr(ctx.role, "value", ctx.role)),
+                        "review_fix": True,
+                    },
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "修复回合会话创建失败，回落阶段会话: initiative=%s stage=%s",
+                    ctx.initiative_id,
+                    ctx.stage,
+                    exc_info=True,
+                )
+            prompt = build_fix_prompt(findings, current_scope)
+            return await _send_turn(
+                provider,
+                fix_session or session,
+                prompt,
+                cwd=cwd,
+                pack=fix_pack,
                 extra_dirs=extra_dirs,
                 on_activity=_activity_callback(ctx),
             )
@@ -1933,10 +1986,12 @@ class HarnessStageExecutor:
             session_id=session.native_id or session.id,
             data_dir=data_dir,
             on_progress=lambda payload: _emit_progress(ctx, payload),
-            circuit_breaker=bool(getattr(cfg, "circuit_breaker", True)),
             complexity=complexity_meta,
             disallowed_tools=review_banned,
             refresh_scope=refresh_scope_turn,
+            parallel_limit=int(getattr(cfg, "parallel_limit", 3) or 3),
+            fix_turn=fix_turn,
+            fix_min_severity=str(getattr(cfg, "fix_min_severity", "major") or "major"),
         )
 
     async def _maybe_consult_subroom(

@@ -134,12 +134,15 @@ class ReviewConfig:
     stages: frozenset[str]
     timeout: float
     blocking_policy: str
-    circuit_breaker: bool = True
     # 自适应档位：按复杂度改轮次（0 轮 = 按老逻辑跳过 LLM 自审）
     adaptive: bool = True
     rounds_simple: int = 0
     rounds_standard: int = 3
     rounds_complex: int = 5
+    # 并发审查上限：每个视角一次独立会话，超限排队
+    parallel_limit: int = 3
+    # 合并后 findings 达到该级别才跑修复回合
+    fix_min_severity: str = "major"
 
     def rounds_for(self, level: str) -> int:
         """复杂度档位 → 实际轮次。未识别档位回落到 ``rounds``。"""
@@ -209,17 +212,23 @@ def load_review_config(harness: str | None = None) -> ReviewConfig:
         except (TypeError, ValueError):
             return fallback
 
+    severity = str(getattr(settings, "review_fix_min_severity", "major") or "major").strip().lower()
+    if severity not in {item.value for item in Severity}:
+        severity = "major"
+
     return ReviewConfig(
         enabled=enabled,
         rounds=max(0, rounds),
         stages=stages,
         timeout=max(10.0, timeout),
         blocking_policy=policy,
-        circuit_breaker=bool(getattr(settings, "review_lens_circuit_breaker", True)),
         adaptive=bool(getattr(settings, "review_adaptive", True)),
         rounds_simple=_as_int("review_rounds_simple", 0),
         rounds_standard=_as_int("review_rounds_standard", 3),
         rounds_complex=_as_int("review_rounds_complex", 5),
+        # 并发上限至少 1：0 会让 Semaphore 直接把所有视角卡死
+        parallel_limit=max(1, _as_int("review_parallel_limit", 3)),
+        fix_min_severity=severity,
     )
 
 
@@ -343,10 +352,14 @@ class ReviewLog(BaseModel):
     stage: str
     role: str
     harness: str = ""
-    mode: str = "session"  # session | static
+    mode: str = "session_parallel"  # session_parallel | static
     session_id: str = ""
     rounds_requested: int = 0
     lenses: list[LensRun] = Field(default_factory=list)
+    # 合并去重后的 findings（跨视角同一条问题只留一条，severity 取高）
+    merged_findings: list[Finding] = Field(default_factory=list)
+    # 修复回合记录：{status, findings_total, fixable_total, duration_ms, scope_refreshed, session_id, reply_chars}
+    fix_turn: dict[str, Any] = Field(default_factory=dict)
     scope: ReviewScope
     verdict: str = "not_run"  # passed | findings | blocking | degraded | not_run
     # 未执行时的顶层原因（skipped / prompted）：排障时不必逐轮翻 lens.summary
@@ -372,8 +385,7 @@ class ReviewLog(BaseModel):
         """给 StageResult.meta 的精简视图（不塞整份 findings）。"""
         blocking = [
             finding.model_dump()
-            for run in self.lenses
-            for finding in run.findings
+            for finding in self.merged_findings
             if finding.severity == Severity.BLOCKING
         ]
         out: dict[str, Any] = {
@@ -386,9 +398,16 @@ class ReviewLog(BaseModel):
             "log_lines_path": self.log_lines_path,
             "blocking_findings": blocking[:5],
             "statuses": {run.lens: run.status.value for run in self.lenses},
-            # 会话隔离是否真生效：1 = 各轮共用阶段会话，N = 每轮独立会话
+            # 并行审查：每个视角一个独立会话，数字应等于已执行视角数
             "isolated_sessions": len({run.session_id for run in self.lenses if run.session_id}),
+            "merged_findings": len(self.merged_findings),
+            "raw_findings": sum(len(run.findings) for run in self.lenses),
         }
+        if self.fix_turn:
+            out["fix_turn"] = {
+                "status": self.fix_turn.get("status", ""),
+                "fixable": self.fix_turn.get("fixable_total", 0),
+            }
         if self.reason:
             out["reason"] = self.reason
         if self.complexity:
@@ -688,6 +707,78 @@ def compute_verdict(runs: list[LensRun]) -> str:
     return "passed"
 
 
+_SEVERITY_RANK = {Severity.MINOR: 1, Severity.MAJOR: 2, Severity.BLOCKING: 3}
+
+# 问题描述做前缀比对时的最短长度：太短（如「命名」）容易误合并不同问题。
+# 中文按字符计数，4 个字已能区分「命名」与「命名不一致」，故取 4。
+_ISSUE_MIN_PREFIX = 4
+
+
+def _finding_file(finding: Finding) -> str:
+    """去重用的文件键：去掉行号后缀。
+
+    不同视角常对同一文件的不同行报同一类问题，行号保留在最终条目里（取首条），
+    但不应让它们逃过去重。
+    """
+    return re.sub(r":\d+(-\d+)?$", "", (finding.where or "").strip())
+
+
+def _normalize_issue(text: str) -> str:
+    """折叠空白与常见标点差异，便于前缀比对。"""
+    return re.sub(r"[\s，,。.；;：:]+", "", (text or "")).lower()
+
+
+def _same_issue(left: str, right: str) -> bool:
+    """两条问题描述是否指向同一件事：短的一方是长的一方的前缀。
+
+    模型在不同视角下常把同一问题写成「缺少空值判断」与「缺少空值判断，会崩」，
+    严格相等会漏合并，纯包含又会把「命名」误判成「命名不一致」的一部分。
+    """
+    a, b = _normalize_issue(left), _normalize_issue(right)
+    if not a or not b:
+        return False
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    return len(short) >= _ISSUE_MIN_PREFIX and long.startswith(short)
+
+
+def merge_findings(runs: list[LensRun]) -> list[Finding]:
+    """合并各视角的 findings：同文件 + 同一问题去重，严重级取最高。
+
+    并行审查后每个视角独立产出结论，同一条问题会被多个视角同时报出；
+    不合并会让修复回合重复处理同一处，也让 ``review.json`` 的条数虚高。
+    """
+    merged: list[Finding] = []
+    for run in runs:
+        for finding in run.findings:
+            target_file = _finding_file(finding)
+            hit: Finding | None = None
+            for existing in merged:
+                if _finding_file(existing) != target_file:
+                    continue
+                if _same_issue(existing.issue, finding.issue):
+                    hit = existing
+                    break
+            if hit is None:
+                merged.append(finding.model_copy())
+                continue
+            # 保留首次出现的位置（最先发现的那处），只在严重级更高时升级
+            if _SEVERITY_RANK.get(finding.severity, 0) > _SEVERITY_RANK.get(hit.severity, 0):
+                hit.severity = finding.severity
+            if not hit.fix and finding.fix:
+                hit.fix = finding.fix
+    order = {Severity.BLOCKING: 0, Severity.MAJOR: 1, Severity.MINOR: 2}
+    return sorted(merged, key=lambda f: order.get(f.severity, 3))
+
+
+def findings_reaching(findings: list[Finding], min_severity: str) -> list[Finding]:
+    """筛选达到修复阈值的条目（severity 越高越严重）。"""
+    try:
+        floor = _SEVERITY_RANK[Severity(str(min_severity or "major").strip().lower())]
+    except (KeyError, ValueError):
+        floor = _SEVERITY_RANK[Severity.MAJOR]
+    return [f for f in findings if _SEVERITY_RANK.get(f.severity, 0) >= floor]
+
+
 # --- 提示词 -------------------------------------------------------------------
 
 
@@ -696,19 +787,19 @@ def build_lens_prompt(
     index: int,
     total: int,
     scope: ReviewScope,
-    previous: list[LensRun],
     disallowed: list[str] | None = None,
 ) -> str:
     """单轮审查提示词：范围 + 视角 + 输出协议。
 
     只带范围与视角，不重复贴需求全文——阶段首轮已经把 PRD/产物给过了，
     这里再灌一遍只会让 self-review 变成「重读 checklist」。
+
+    不带其它视角的结论：并行审查的前提就是各视角独立，看到别人的判断会
+    产生「表面一致但缺少独立证据」的结论（业内多智能体审查的共识）。
     """
-    rule = (
-        "发现问题就地在代码里修复，修复后继续检查；确实无法修复的标 blocking。"
-        if lens.fix_allowed
-        else "本轮只记录缺口，禁止修改任何文件（包括测试文件）。"
-    )
+    # 审查阶段一律只读：并行前提是各视角看同一份代码，边审边改会让后完成的视角
+    # 看到被改过的文件，独立性失效。需要改的东西由合并后的修复回合统一处理。
+    rule = "只读审查：可以读文件，但禁止修改、创建、删除任何文件；要改的地方写进 findings。"
     # 有 diff 正文时明令禁止逐个 Read：这是 24 文件场景下 16 分钟空转的直接原因
     read_rule = (
         "- 改动已在上面给出，默认不要逐个 Read 文件；仅在需要调用链上下文时读取，最多 3 次。\n"
@@ -722,15 +813,12 @@ def build_lens_prompt(
         if disallowed
         else ""
     )
-    done = "、".join(f"{run.title}={run.status.value}" for run in previous)
-    history = f"\n前面几轮结论（不要重复审这些角度）：{done}\n" if done else ""
     return (
-        f"## 多镜头自审 · 第 {index}/{total} 轮：{lens.title}\n\n"
-        "你正在为同一个任务的阶段收尾做一次独立自审：看不到前几轮的对话，"
-        "只以本轮给定的改动面与前几轮结论为准。审查对象是本阶段的真实改动，"
+        f"## 多镜头自审 · 视角 {index}/{total}：{lens.title}\n\n"
+        "你正在为同一个任务的阶段收尾做一次独立自审：看不到其它视角的结论，"
+        "只以本轮给定的改动面为准。审查对象是本阶段的真实改动，"
         "不是重新读一遍需求。\n\n"
         f"### 审查范围\n{scope.render()}\n"
-        f"{history}\n"
         f"### 本轮视角\n{lens.instruction}\n\n"
         "### 规则\n"
         f"- {rule}\n"
@@ -747,6 +835,43 @@ def build_lens_prompt(
         "- 没发现问题时 status=passed、findings=[]；问题已在本轮修好且无残留时也用 passed，"
         "并在 summary 写明修了什么。"
     )
+
+
+def build_fix_prompt(findings: list[Finding], scope: ReviewScope) -> str:
+    """修复回合提示词：只给去重后的可修条目，不给审查视角。
+
+    与 ``build_lens_prompt`` 的区别：允许改代码、目标是把清单修完，而不是再审一遍。
+    """
+    lines = [
+        "## 自审修复回合",
+        "",
+        "上一轮自审（多视角并行）已合并出下面这些问题。请直接改代码把它们修掉。",
+        "",
+        "### 审查范围",
+        scope.render(),
+        "",
+        f"### 待修复清单（{len(findings)} 条）",
+    ]
+    for index, finding in enumerate(findings, start=1):
+        location = f" `{finding.where}`" if finding.where else ""
+        lines.append(f"{index}. [{finding.severity.value}]{location} {finding.issue}")
+        if finding.fix:
+            lines.append(f"   - 建议：{finding.fix}")
+    lines.extend(
+        [
+            "",
+            "### 规则",
+            "- 只修上面清单里的问题；清单外的改动一律不做。",
+            "- 修完用一句话确认改了什么；无法修复的条目原样列出并说明原因。",
+            "- 不要重新审查整个阶段，也不要新增测试文件（测试缺口类条目只做记录）。",
+            "",
+            "回复结尾输出一个 ```review 围栏块（JSON）："
+            '{"status": "passed|findings", "findings": [{"severity": "...", '
+            '"where": "file:line", "issue": "未修复的问题", "fix": "原因"}], '
+            '"summary": "修了什么"}',
+        ]
+    )
+    return "\n".join(lines)
 
 
 # --- 日志落盘 -----------------------------------------------------------------
@@ -816,6 +941,8 @@ def _append_run_log(log: ReviewLog, run: LensRun) -> None:
 SendTurn = Callable[[str], Awaitable[Any]]
 # 改动面重采集：返回新的 scope；None = 采集失败沿用上一轮；返回同一对象 = 未变化
 RefreshScopeFn = Callable[[], Awaitable[ReviewScope | None]]
+# 修复回合：入参为合并去重后的 findings 与当前审查范围，返回 provider 回复
+FixTurnFn = Callable[[list[Finding], ReviewScope], Awaitable[Any]]
 # 进度回调：同步或异步均可，异常一律吞掉（进度不能反过来失败掉阶段）
 ProgressFn = Callable[[dict[str, Any]], Any]
 
@@ -864,23 +991,27 @@ async def run_review_lenses(
     session_id: str = "",
     data_dir: Path | None = None,
     on_progress: ProgressFn | None = None,
-    circuit_breaker: bool = True,
     complexity: dict[str, Any] | None = None,
     disallowed_tools: list[str] | None = None,
     refresh_scope: RefreshScopeFn | None = None,
+    parallel_limit: int = 3,
+    fix_turn: FixTurnFn | None = None,
+    fix_min_severity: str = "major",
 ) -> ReviewLog:
-    """串行跑 N 轮审查，返回汇总日志。
+    """并发跑 N 个审查视角 → 合并去重 → 可选一次修复回合。
 
-    串行是语义要求（角度去重 / 就地修复 / 熔断互斥），与「是否共用会话」无关：
-    - ``send_turn`` 由执行器注入，每轮可以落在独立会话上（会话隔离），因此这里
-      不感知 vendor，也不知道会话是怎么建的；
-    - 轮次之间唯一的显式输入是 ``previous`` 里前几轮的状态与结论（见
-      ``build_lens_prompt``），不再依赖「上一轮对话历史还在」；
-    - ``refresh_scope`` 在每轮开始前重采集改动面（上一轮可能就地修过文件）。
-      返回 ``None`` 或抛异常表示采集失败，沿用上一轮 scope；返回同一对象表示
-      改动面没变，避免重复渲染 prompt。
+    为什么改成并发（见 docs/plans/2026-12-02-A-自审并行化可执行计划.md）：
+    - 串行的三个理由里只有「就地修复」是真约束，而它恰好是锚定效应的来源
+      （后一轮看到前一轮结论，容易跟着前一轮判断走）；
+    - 业内的多智能体审查是「并行独立审查 → 合并去重 → 独立验证」，本实现对齐这个形态；
+    - 每个视角仍落在独立会话上（``send_turn`` 由执行器注入），互不可见。
 
-    任何一轮超时/异常只把该轮标 failed，后续轮次继续——自审是增强项。
+    三件事：
+    1. N 个视角并发**只读**审查，``Semaphore(parallel_limit)`` 控并发；
+    2. ``merge_findings`` 跨视角去重，严重级取高；
+    3. 合并后有条目达到 ``fix_min_severity`` 时，用 ``fix_turn`` 跑一次修复回合。
+
+    单个视角超时/异常只把自己标 failed，不影响其它视角，也不熔断。
     """
     lenses = select_lenses(rounds)
     started = time.monotonic()
@@ -889,7 +1020,7 @@ async def run_review_lenses(
         stage=ctx.stage,
         role=role_key(ctx.role),
         harness=harness,
-        mode="session",
+        mode="session_parallel",
         session_id=session_id,
         rounds_requested=rounds,
         scope=scope,
@@ -901,46 +1032,11 @@ async def run_review_lenses(
         log.log_path = str(log_dir / "review.json")
         log.log_lines_path = str(log_dir / "review.jsonl")
 
-    runs: list[LensRun] = []
-    # 熔断额度：任意一轮超时后仍允许「再等一轮」，第二次超时即跳过剩余视角。
-    # 三个视角各超时一次 = 15 分钟纯等待，UI 上完全看不出在干什么。
-    timeout_credits = 1
-    skip_reason = ""
-    for index, lens in enumerate(lenses, start=1):
-        if skip_reason:
-            skipped = LensRun(
-                lens=lens.name,
-                title=lens.title,
-                round=index,
-                status=LensStatus.SKIPPED,
-                summary=skip_reason,
-                started_at=utc_now().isoformat(),
-                ended_at=utc_now().isoformat(),
-            )
-            runs.append(skipped)
-            _append_run_log(log, skipped)
-            await _notify_progress(
-                on_progress,
-                {
-                    "phase": "review_skip",
-                    "round": index,
-                    "total": len(lenses),
-                    "lens": lens.name,
-                    "title": lens.title,
-                    "status": skipped.status.value,
-                },
-            )
-            continue
+    total = len(lenses)
+    sem = asyncio.Semaphore(max(1, int(parallel_limit or 1)))
 
-        # 上一轮可能就地修过文件：本轮开审前重采集改动面（失败沿用上一轮）
-        refreshed = False
-        if refresh_scope is not None and index > 1:
-            new_scope = await _refresh_scope_safe(refresh_scope, ctx, index)
-            if new_scope is not None:
-                # 返回同一对象 = diff 指纹未变，说明上一轮没有产生新改动
-                refreshed = new_scope is not scope
-                scope = new_scope
-        prompt = build_lens_prompt(lens, index, len(lenses), scope, runs, disallowed_tools or [])
+    # 并发主体：每个视角独立会话、独立超时，异常不互相传播
+    async def _guard(index: int, lens: Lens) -> LensRun:
         run = LensRun(
             lens=lens.name,
             title=lens.title,
@@ -948,68 +1044,60 @@ async def run_review_lenses(
             status=LensStatus.FAILED,
             started_at=utc_now().isoformat(),
             scope_source=scope.source,
-            scope_refreshed=refreshed,
         )
+        prompt = build_lens_prompt(lens, index, total, scope, disallowed_tools or [])
         run_started = time.monotonic()
-        await _notify_progress(
-            on_progress,
-            {
-                "phase": "review_start",
-                "round": index,
-                "total": len(lenses),
-                "lens": lens.name,
-                "title": lens.title,
-                "timeout": timeout,
-                # 本轮是否换了一份改动面：前端可据此提示「已包含上一轮修复」
-                "scope_source": scope.source,
-                "scope_refreshed": refreshed,
-            },
-        )
-        try:
-            reply = await asyncio.wait_for(send_turn(prompt), timeout=timeout)
-        except TimeoutError:
-            run.error = f"timeout after {timeout:.0f}s"
-            logger.warning(
-                "自审轮次超时: initiative=%s stage=%s lens=%s timeout=%.0fs credits=%d",
-                ctx.initiative_id,
-                ctx.stage,
-                lens.name,
-                timeout,
-                timeout_credits,
+        async with sem:
+            await _notify_progress(
+                on_progress,
+                {
+                    "phase": "review_start",
+                    "round": index,
+                    "total": total,
+                    "lens": lens.name,
+                    "title": lens.title,
+                    "timeout": timeout,
+                    "scope_source": scope.source,
+                    "concurrent": True,
+                },
             )
-            if circuit_breaker:
-                if timeout_credits <= 0:
-                    skip_reason = f"熔断：第 {index} 轮超时，跳过剩余审查"
-                else:
-                    timeout_credits -= 1
-        except Exception as exc:  # noqa: BLE001 — 单轮失败不打断阶段
-            run.error = str(exc)[:300]
-            logger.warning(
-                "自审轮次异常: initiative=%s stage=%s lens=%s",
-                ctx.initiative_id,
-                ctx.stage,
-                lens.name,
-                exc_info=True,
-            )
-        else:
-            # 记录本轮落点会话：隔离生效时各轮不同，用于复盘「是否真的换了上下文」
-            run.session_id = str(getattr(reply, "session_id", "") or "")
-            run.native_id = str(getattr(reply, "native_id", "") or "")
-            text = str(getattr(reply, "text", "") or "")
-            run.reply_chars = len(text)
-            status, findings, reviewed, summary = parse_review_reply(text)
-            run.status = status
-            run.findings = findings
-            run.reviewed = reviewed
-            run.summary = summary
-            if status == LensStatus.UNPARSED:
-                run.error = "回复缺少 ```review 协议块"
+            try:
+                reply = await asyncio.wait_for(send_turn(prompt), timeout=timeout)
+            except TimeoutError:
+                run.error = f"timeout after {timeout:.0f}s"
+                logger.warning(
+                    "自审视角超时（不影响其它视角）: initiative=%s stage=%s lens=%s timeout=%.0fs",
+                    ctx.initiative_id,
+                    ctx.stage,
+                    lens.name,
+                    timeout,
+                )
+            except Exception as exc:  # noqa: BLE001 — 单视角失败不打断阶段
+                run.error = str(exc)[:300]
+                logger.warning(
+                    "自审视角异常: initiative=%s stage=%s lens=%s",
+                    ctx.initiative_id,
+                    ctx.stage,
+                    lens.name,
+                    exc_info=True,
+                )
+            else:
+                run.session_id = str(getattr(reply, "session_id", "") or "")
+                run.native_id = str(getattr(reply, "native_id", "") or "")
+                text = str(getattr(reply, "text", "") or "")
+                run.reply_chars = len(text)
+                status, findings, reviewed, summary = parse_review_reply(text)
+                run.status = status
+                run.findings = findings
+                run.reviewed = reviewed
+                run.summary = summary
+                if status == LensStatus.UNPARSED:
+                    run.error = "回复缺少 ```review 协议块"
         run.ended_at = utc_now().isoformat()
         run.duration_ms = int((time.monotonic() - run_started) * 1000)
-        runs.append(run)
         _append_run_log(log, run)
         logger.info(
-            "自审轮次完成: initiative=%s stage=%s lens=%s status=%s findings=%s duration=%dms",
+            "自审视角完成: initiative=%s stage=%s lens=%s status=%s findings=%s duration=%dms",
             ctx.initiative_id,
             ctx.stage,
             lens.name,
@@ -1022,22 +1110,91 @@ async def run_review_lenses(
             {
                 "phase": "review_end",
                 "round": index,
-                "total": len(lenses),
+                "total": total,
                 "lens": lens.name,
                 "title": lens.title,
                 "status": run.status.value,
                 "findings": len(run.findings),
                 "duration_ms": run.duration_ms,
                 "error": run.error,
+                "concurrent": True,
             },
         )
+        return run
+
+    runs = list(await asyncio.gather(*(_guard(i, lens) for i, lens in enumerate(lenses, 1))))
+    # gather 保序返回，但完成顺序不同：按 round 排回去，review.json 才稳定
+    runs.sort(key=lambda item: item.round)
 
     log.lenses = runs
     log.verdict = compute_verdict(runs)
+    log.merged_findings = merge_findings(runs)
     log.blocking_count = sum(
-        1 for run in runs for finding in run.findings if finding.severity == Severity.BLOCKING
+        1 for finding in log.merged_findings if finding.severity == Severity.BLOCKING
     )
     log.degraded = any(run.status in {LensStatus.UNPARSED, LensStatus.FAILED} for run in runs)
+
+    # 修复回合：只有合并后还有达标条目时才跑，一次会话，不参与 verdict
+    fixable = findings_reaching(log.merged_findings, fix_min_severity)
+    if fixable and fix_turn is not None:
+        fix_started = time.monotonic()
+        await _notify_progress(
+            on_progress,
+            {"phase": "review_start", "total": total, "lens": "fix", "title": "修复回合",
+             "concurrent": False, "fixable": len(fixable)},
+        )
+        try:
+            fix_reply = await asyncio.wait_for(fix_turn(fixable, scope), timeout=timeout)
+            log.fix_turn = {
+                "status": "ok" if str(getattr(fix_reply, "status", "")) == "ok" else "failed",
+                "findings_total": len(log.merged_findings),
+                "fixable_total": len(fixable),
+                "session_id": str(getattr(fix_reply, "session_id", "") or ""),
+                "reply_chars": len(str(getattr(fix_reply, "text", "") or "")),
+                "scope_refreshed": False,
+            }
+            # 修复可能改了文件：重采集一次改动面，写进日志供复盘
+            if refresh_scope is not None:
+                new_scope = await _refresh_scope_safe(refresh_scope, ctx, 0)
+                if new_scope is not None and new_scope is not scope:
+                    log.scope = new_scope
+                    log.fix_turn["scope_refreshed"] = True
+        except TimeoutError:
+            log.fix_turn = {
+                "status": "timeout",
+                "findings_total": len(log.merged_findings),
+                "fixable_total": len(fixable),
+                "scope_refreshed": False,
+            }
+            logger.warning(
+                "修复回合超时: initiative=%s stage=%s fixable=%d timeout=%.0fs",
+                ctx.initiative_id,
+                ctx.stage,
+                len(fixable),
+                timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 — 修复失败不影响已得结论
+            log.fix_turn = {
+                "status": "failed",
+                "findings_total": len(log.merged_findings),
+                "fixable_total": len(fixable),
+                "error": str(exc)[:300],
+                "scope_refreshed": False,
+            }
+            logger.warning(
+                "修复回合异常: initiative=%s stage=%s",
+                ctx.initiative_id,
+                ctx.stage,
+                exc_info=True,
+            )
+        log.fix_turn["duration_ms"] = int((time.monotonic() - fix_started) * 1000)
+        await _notify_progress(
+            on_progress,
+            {"phase": "review_end", "total": total, "lens": "fix", "title": "修复回合",
+             "status": log.fix_turn.get("status", ""), "concurrent": False,
+             "duration_ms": log.fix_turn["duration_ms"]},
+        )
+
     log.ended_at = utc_now().isoformat()
     log.duration_ms = int((time.monotonic() - started) * 1000)
     return _persist(log, data_dir)
@@ -1165,8 +1322,30 @@ def render_review_markdown(log: ReviewLog) -> str:
     if log.reason:
         # 跳过/静态模式的真实原因放在最显眼处：否则报告只写 not_run 无从判断
         lines.insert(3, f"- 未执行原因：{log.reason}")
+    if log.merged_findings:
+        raw = sum(len(run.findings) for run in log.lenses)
+        lines.append(
+            f"## 合并后的发现（{len(log.merged_findings)} 条 / 原始 {raw} 条）"
+        )
+        for finding in log.merged_findings:
+            location = f" `{finding.where}`" if finding.where else ""
+            fix = f"；建议：{finding.fix}" if finding.fix else ""
+            lines.append(f"- [{finding.severity.value}]{location} {finding.issue}{fix}")
+        lines.append("")
+    if log.fix_turn:
+        status = log.fix_turn.get("status", "")
+        lines.append(f"## 修复回合 — `{status}`")
+        lines.append(
+            f"- 达标条目 {log.fix_turn.get('fixable_total', 0)} / 合并后 "
+            f"{log.fix_turn.get('findings_total', 0)} 条"
+        )
+        if log.fix_turn.get("scope_refreshed"):
+            lines.append("- 修复后改动面已重采集")
+        if log.fix_turn.get("error"):
+            lines.append(f"- 异常：{log.fix_turn['error']}")
+        lines.append("")
     for run in log.lenses:
-        lines.append(f"## 第 {run.round} 轮 · {run.title} — `{run.status.value}`")
+        lines.append(f"## 视角 {run.round} · {run.title} — `{run.status.value}`")
         if run.summary:
             lines.append(f"- 结论：{run.summary}")
         if run.reviewed:

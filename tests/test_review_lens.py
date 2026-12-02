@@ -13,14 +13,20 @@ from sortie_deck.harness_providers.executor import HarnessStageExecutor
 from sortie_deck.models import RoleId, StageContext
 from sortie_deck.review_lens import (
     LENSES,
+    Finding,
+    LensRun,
     LensStatus,
     ReviewConfig,
     ReviewScope,
+    Severity,
+    build_fix_prompt,
     build_scope,
     build_skipped_log,
     build_static_review_section,
     clip_diff,
     compute_verdict,
+    findings_reaching,
+    merge_findings,
     parse_diff_stats,
     parse_review_reply,
     record_static_review,
@@ -355,28 +361,25 @@ def test_review_timeout_budget_respects_stage_deadline(tmp_path):
     assert _review_timeout_within_budget(ctx_none, 0, 900, 3) == 900
 
 
-async def test_review_circuit_breaker_skips_remaining_rounds(tmp_path):
-    """首轮超时后再给一轮，第二次超时即熔断，不再各等一个超时窗口。"""
+async def test_review_single_lens_timeout_does_not_block_others(tmp_path):
+    """并行审查下单个视角超时只把自己标 failed，其它视角照常完成，不熔断。"""
     ctx = _ctx(tmp_path)
     scope = ReviewScope(stage="eng_web", role="eng_web")
     calls: list[str] = []
 
-    async def slow(prompt: str) -> HarnessReply:
+    async def slow_first(prompt: str) -> HarnessReply:
         calls.append(prompt)
-        await asyncio.sleep(0.3)
+        # 第一个视角超时，其余正常返回
+        if "正确性与不变量" in prompt:
+            await asyncio.sleep(0.3)
         return _reply(_review_text())
 
     log = await run_review_lenses(
-        ctx, scope, slow, rounds=3, timeout=0.01, data_dir=tmp_path / "data"
+        ctx, scope, slow_first, rounds=3, timeout=0.05, data_dir=tmp_path / "data"
     )
 
-    assert len(calls) == 2  # 第三轮没有真正发出去
-    assert [run.status for run in log.lenses] == [
-        LensStatus.FAILED,
-        LensStatus.FAILED,
-        LensStatus.SKIPPED,
-    ]
-    assert "熔断" in log.lenses[2].summary
+    assert len(calls) == 3  # 三个视角都发出去了（不是熔断后只跑两个）
+    assert [run.status.value for run in log.lenses] == ["failed", "passed", "passed"]
 
 
 async def test_review_progress_events_cover_each_round(tmp_path):
@@ -519,7 +522,8 @@ def test_executor_escalates_when_review_has_blocking(tmp_path, monkeypatch):
 
     assert result.status == "needs_hitl"
     assert result.meta["review_blocking"] is True
-    assert result.meta["review"]["blocking"] == 3  # 三轮各报一条
+    # 三个视角报的是同一条问题 → 合并去重后只剩 1 条
+    assert result.meta["review"]["blocking"] == 1
     assert "blocking" in result.message
 
 
@@ -632,13 +636,10 @@ def test_merge_disallowed_keeps_stage_pack_intact():
 # --- 7. 会话隔离（每轮独立会话 + 改动面重采集）--------------------------------
 
 
-async def test_run_review_lenses_refreshes_scope_between_rounds(tmp_path):
-    """第 2、3 轮开审前重采集改动面；同一对象表示未变化，不标 refreshed。"""
+async def test_run_review_lenses_does_not_refresh_scope_between_lenses(tmp_path):
+    """并行审查看同一份改动面：轮间不重采集（重采集只在修复回合之后发生一次）。"""
     ctx = _ctx(tmp_path)
     first = ReviewScope(stage="eng_web", role="eng_web", changed_files=["src/a.py"])
-    second = ReviewScope(
-        stage="eng_web", role="eng_web", changed_files=["src/a.py", "src/b.py"]
-    )
     prompts: list[str] = []
     calls = {"n": 0}
 
@@ -648,7 +649,7 @@ async def test_run_review_lenses_refreshes_scope_between_rounds(tmp_path):
 
     async def refresh() -> ReviewScope:
         calls["n"] += 1
-        return second
+        return ReviewScope(stage="eng_web", role="eng_web", changed_files=["src/b.py"])
 
     log = await run_review_lenses(
         ctx,
@@ -660,19 +661,15 @@ async def test_run_review_lenses_refreshes_scope_between_rounds(tmp_path):
         data_dir=tmp_path / "data",
     )
 
-    # 第 1 轮用首轮 scope，第 2/3 轮各重采集一次
-    assert calls["n"] == 2
-    assert "src/b.py" not in prompts[0]
-    assert "src/b.py" in prompts[1]
-    assert "src/b.py" in prompts[2]
-    assert log.lenses[0].scope_refreshed is False
-    assert log.lenses[1].scope_refreshed is True
-    # 第二次返回同一对象 = 指纹未变，本轮不算刷新
-    assert log.lenses[2].scope_refreshed is False
+    # 没有修复回合（全 passed）→ 一次都不需重采集
+    assert calls["n"] == 0
+    assert all("src/a.py" in prompt for prompt in prompts)
+    assert all(run.scope_refreshed is False for run in log.lenses)
+    assert log.merged_findings == []
 
 
-async def test_run_review_lenses_keeps_previous_scope_when_refresh_fails(tmp_path):
-    """重采集失败（None / 异常）时沿用上一轮 scope，轮次照跑，不降级为 failed。"""
+async def test_run_review_lenses_keeps_scope_when_refresh_fails(tmp_path):
+    """重采集失败（None / 异常）时沿用原 scope，不把任何视角判成 failed。"""
     ctx = _ctx(tmp_path)
     scope = ReviewScope(stage="eng_web", role="eng_web", changed_files=["src/a.py"])
     prompts: list[str] = []
@@ -740,8 +737,8 @@ class _IsolatedSessionProvider:
         )
 
 
-async def test_run_review_creates_isolated_session_per_round(tmp_path):
-    """串行不变，但每轮落在独立会话；改动面按轮重采集且带指纹短路。"""
+async def test_run_review_creates_isolated_session_per_lens(tmp_path):
+    """并行审查：每个视角一个独立会话，且不供给子代理。"""
     from dataclasses import replace
 
     from sortie_deck.review_lens import load_review_config
@@ -754,11 +751,6 @@ async def test_run_review_creates_isolated_session_per_round(tmp_path):
     ctx = _ctx(tmp_path)
     provider = _IsolatedSessionProvider()
     cfg = replace(load_review_config("fake_review"), rounds=3, adaptive=False, timeout=5.0)
-    refreshes = {"n": 0}
-
-    async def refresh_diff() -> str:
-        refreshes["n"] += 1
-        return diff  # 与首轮一致：调用发生但不重渲染 scope
 
     log = await HarnessStageExecutor()._run_review(
         ctx,
@@ -773,14 +765,244 @@ async def test_run_review_creates_isolated_session_per_round(tmp_path):
         data_dir=tmp_path / "data",
         workspace=workspace,
         cfg=cfg,
-        refresh_diff=refresh_diff,
     )
 
     assert len(provider.sessions) == 3
     assert len(log.lenses) == 3
     assert len({run.session_id for run in log.lenses}) == 3
-    assert refreshes["n"] == 2  # 第 2、3 轮各一次
-    assert all(run.scope_refreshed is False for run in log.lenses)
+    assert log.mode == "session_parallel"
     assert log.summary()["isolated_sessions"] == 3
     # 自审轮不供给子代理：否则「自审里再委派」的成本无法归因
     assert all(not (pack.get("subagents") or {}) for pack in provider.packs)
+
+
+# --- 8. 并行审查：并发、隔离、合并去重、修复回合 -------------------------------
+
+
+def _lens_run(name: str, *, status: LensStatus, findings: list[Finding] | None = None) -> LensRun:
+    return LensRun(
+        lens=name,
+        title=name,
+        round=1,
+        status=status,
+        findings=list(findings or []),
+    )
+
+
+def test_merge_findings_dedupes_same_file_and_issue():
+    """同文件不同行、同一问题 → 合并为一条；severity 取最高。"""
+    runs = [
+        _lens_run(
+            "correctness",
+            status=LensStatus.MAJOR if False else LensStatus.FINDINGS,
+            findings=[
+                Finding(severity=Severity.MINOR, where="src/a.py:12", issue="缺少空值判断"),
+            ],
+        ),
+        _lens_run(
+            "boundaries",
+            status=LensStatus.BLOCKING,
+            findings=[
+                Finding(severity=Severity.BLOCKING, where="src/a.py:48", issue="缺少空值判断，会崩"),
+            ],
+        ),
+    ]
+
+    merged = merge_findings(runs)
+
+    assert len(merged) == 1
+    assert merged[0].severity == Severity.BLOCKING
+    # 保留首次出现的位置，不因为升了严重级就换行号
+    assert merged[0].where == "src/a.py:12"
+
+
+def test_merge_findings_keeps_different_files_apart():
+    """不同文件即使 issue 相同也不合并（是两个独立的修复点）。"""
+    runs = [
+        _lens_run(
+            "correctness",
+            status=LensStatus.FINDINGS,
+            findings=[
+                Finding(severity=Severity.MAJOR, where="src/a.py:1", issue="未处理异常"),
+                Finding(severity=Severity.MAJOR, where="src/b.py:1", issue="未处理异常"),
+            ],
+        )
+    ]
+
+    assert len(merge_findings(runs)) == 2
+
+
+def test_findings_reaching_threshold():
+    findings = [
+        Finding(severity=Severity.MINOR, where="a.py:1", issue="x"),
+        Finding(severity=Severity.MAJOR, where="b.py:1", issue="y"),
+        Finding(severity=Severity.BLOCKING, where="c.py:1", issue="z"),
+    ]
+
+    assert [f.where for f in findings_reaching(findings, "major")] == ["b.py:1", "c.py:1"]
+    assert [f.where for f in findings_reaching(findings, "minor")] == ["a.py:1", "b.py:1", "c.py:1"]
+    # 非法阈值回落到 major，不能因为配置写错就放过 blocking
+    assert len(findings_reaching(findings, "bogus")) == 2
+
+
+async def test_parallel_lenses_start_together(tmp_path):
+    """并行审查：三个视角几乎同时开始，总耗时接近单轮而非三倍。"""
+    ctx = _ctx(tmp_path)
+    scope = ReviewScope(stage="eng_web", role="eng_web")
+    starts: list[float] = []
+
+    async def send(_prompt: str) -> HarnessReply:
+        starts.append(time.monotonic())
+        await asyncio.sleep(0.2)
+        return _reply(_review_text("passed"))
+
+    started = time.monotonic()
+    log = await run_review_lenses(
+        ctx, scope, send, rounds=3, timeout=5, parallel_limit=3, data_dir=tmp_path / "data"
+    )
+    elapsed = time.monotonic() - started
+
+    assert len(starts) == 3
+    assert max(starts) - min(starts) < 0.1  # 同时起跑
+    assert elapsed < 0.5  # 3 × 0.2s 串行会是 0.6s+
+    assert log.verdict == "passed"
+
+
+async def test_parallel_limit_caps_concurrency(tmp_path):
+    """并发上限生效：同时运行数不超过 parallel_limit。"""
+    ctx = _ctx(tmp_path)
+    scope = ReviewScope(stage="eng_web", role="eng_web")
+    running = {"now": 0, "peak": 0}
+
+    async def send(_prompt: str) -> HarnessReply:
+        running["now"] += 1
+        running["peak"] = max(running["peak"], running["now"])
+        await asyncio.sleep(0.05)
+        running["now"] -= 1
+        return _reply(_review_text("passed"))
+
+    await run_review_lenses(
+        ctx, scope, send, rounds=5, timeout=5, parallel_limit=2, data_dir=tmp_path / "data"
+    )
+
+    assert running["peak"] == 2
+
+
+async def test_lenses_do_not_see_each_other_conclusions(tmp_path):
+    """视角隔离：每个 prompt 都不含其它视角的结论。"""
+    ctx = _ctx(tmp_path)
+    scope = ReviewScope(stage="eng_web", role="eng_web")
+    prompts: list[str] = []
+
+    async def send(prompt: str) -> HarnessReply:
+        prompts.append(prompt)
+        return _reply(_review_text("findings"))
+
+    await run_review_lenses(
+        ctx, scope, send, rounds=3, timeout=5, data_dir=tmp_path / "data"
+    )
+
+    for prompt in prompts:
+        assert "前面几轮结论" not in prompt
+        assert "不要重复审这些角度" not in prompt
+        # 并行审查必须明确告知：其它视角同时在跑、互相看不到
+        assert "看不到其它视角的结论" in prompt
+
+
+async def test_fix_turn_runs_once_when_findings_reach_threshold(tmp_path):
+    """合并后有条目达阈值 → 修复回合跑一次；prompt 里是去重后的清单。"""
+    ctx = _ctx(tmp_path)
+    scope = ReviewScope(stage="eng_web", role="eng_web")
+    fix_calls: list[str] = []
+
+    async def send(prompt: str) -> HarnessReply:
+        # 两个视角报同一条 blocking，一个报 minor
+        if "正确性与不变量" in prompt or "空值与边界" in prompt:
+            return _reply(
+                _review_text(
+                    "blocking",
+                    [{"severity": "blocking", "where": "src/a.py:9", "issue": "并发写覆盖", "fix": "加锁"}],
+                )
+            )
+        return _reply(
+            _review_text(
+                "findings",
+                [{"severity": "minor", "where": "src/b.py:2", "issue": "命名", "fix": "重命名"}],
+            )
+        )
+
+    async def fix(findings: list[Finding], current_scope: ReviewScope) -> HarnessReply:
+        fix_calls.append(build_fix_prompt(findings, current_scope))
+        return _reply(_review_text("passed"))
+
+    log = await run_review_lenses(
+        ctx,
+        scope,
+        send,
+        rounds=3,
+        timeout=5,
+        data_dir=tmp_path / "data",
+        fix_turn=fix,
+        fix_min_severity="major",
+    )
+
+    assert len(fix_calls) == 1
+    assert "并发写覆盖" in fix_calls[0]
+    assert "命名" not in fix_calls[0]  # minor 未达阈值
+    assert len(log.merged_findings) == 2  # blocking + minor 都在汇总里
+    assert log.fix_turn["status"] == "ok"
+    assert log.fix_turn["fixable_total"] == 1
+    # verdict 由审查阶段决定，不被修复回合改写
+    assert log.verdict == "blocking"
+
+
+async def test_fix_turn_skipped_when_only_minor(tmp_path):
+    """只有 minor 且阈值是 major → 不开修复回合。"""
+    ctx = _ctx(tmp_path)
+    scope = ReviewScope(stage="eng_web", role="eng_web")
+    calls = {"n": 0}
+
+    async def send(_prompt: str) -> HarnessReply:
+        return _reply(
+            _review_text(
+                "findings",
+                [{"severity": "minor", "where": "src/b.py:2", "issue": "命名", "fix": "重命名"}],
+            )
+        )
+
+    async def fix(_findings: list[Finding], _scope: ReviewScope) -> HarnessReply:
+        calls["n"] += 1
+        return _reply(_review_text("passed"))
+
+    log = await run_review_lenses(
+        ctx, scope, send, rounds=3, timeout=5, data_dir=tmp_path / "data", fix_turn=fix
+    )
+
+    assert calls["n"] == 0
+    assert log.fix_turn == {}
+    assert log.verdict == "findings"
+
+
+async def test_fix_turn_failure_keeps_review_verdict(tmp_path):
+    """修复回合抛异常：只记 fix_turn.status=failed，审查结论不变。"""
+    ctx = _ctx(tmp_path)
+    scope = ReviewScope(stage="eng_web", role="eng_web")
+
+    async def send(_prompt: str) -> HarnessReply:
+        return _reply(
+            _review_text(
+                "blocking",
+                [{"severity": "blocking", "where": "src/a.py:9", "issue": "越权", "fix": "鉴权"}],
+            )
+        )
+
+    async def broken_fix(_findings: list[Finding], _scope: ReviewScope) -> HarnessReply:
+        raise RuntimeError("session died")
+
+    log = await run_review_lenses(
+        ctx, scope, send, rounds=3, timeout=5, data_dir=tmp_path / "data", fix_turn=broken_fix
+    )
+
+    assert log.fix_turn["status"] == "failed"
+    assert "session died" in log.fix_turn["error"]
+    assert log.verdict == "blocking"
