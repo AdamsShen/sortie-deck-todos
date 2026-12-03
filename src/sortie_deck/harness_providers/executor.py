@@ -2505,11 +2505,17 @@ class HarnessStageExecutor:
                     else "this stage has no contract artifact — do not write stage documents there."
                 )
                 location_line += f"\nContract artifacts dir: `{artifact_dir}` — {write_hint}"
-        # 段序按「稳定 → 易变」排列（见 docs/plans/2026-12-02-C-Prompt缓存可执行计划.md T2）：
-        # 厂商的 prompt cache 是前缀匹配，稳定内容放前面才可能命中；易变内容
-        # （产物摘要 / RAG / 记忆 / 本任务 brief）必须集中在尾部。
-        # 注意结尾仍保留 SCOPE_GUARD 的精简版——模型对结尾指令最敏感，
-        # 完整版前移是为了缓存，精简版留在最后是为了约束力，两者不能合并。
+        # 段序按「稳定 → 易变」排列：
+        # 稳定内容（人设 / 协议 / 边界）放前面，易变内容（产物摘要 / RAG / 记忆 /
+        # 本任务 brief）集中在尾部，读起来也更清楚。
+        #
+        # 注意：这**不是**性能优化。2026-12-02 的 A/B 实测（4 个同 brief 任务）
+        # 表明改段序对耗时没有可测影响——缓存命中率两组都是 92~95%，因为这段
+        # prompt 只占主回合累计上下文的 0.3%，缓存命中主要来自 CLI 自己的会话
+        # 累积。详见 docs/plans/2026-12-02-C-Prompt缓存可执行计划.md 第 9 节。
+        #
+        # 结尾仍保留 SCOPE_GUARD 精简版：模型对结尾指令最敏感，完整版在前、
+        # 精简版在后，两者不能合并。
         stable: list[str] = [
             ctx.persona or f"You are the {ctx.role} agent in Sortie Deck.",
             (
@@ -2647,27 +2653,7 @@ class HarnessStageExecutor:
             "what this stage produced (files written, decisions, next step).",
         ]
         sections = stable + volatile + tail
-        prompt = "\n\n".join(s for s in sections if s and s.strip())
-        self._log_prefix_stability(ctx, stable, prompt)
-        return prompt
-
-    @staticmethod
-    def _log_prefix_stability(ctx: StageContext, stable: list[str], prompt: str) -> None:
-        """记一条前缀占比：稳定区占整个 prompt 的比例越高，缓存命中越划算。
-
-        只打 debug：这是给「缓存到底有没有意义」提供依据的观测，不该进 info 日志。
-        """
-        if not prompt:
-            return
-        stable_len = len("\n\n".join(s for s in stable if s and s.strip()))
-        logger.debug(
-            "prompt 前缀: initiative=%s stage=%s stable=%d total=%d ratio=%.2f",
-            ctx.initiative_id,
-            ctx.stage,
-            stable_len,
-            len(prompt),
-            stable_len / len(prompt),
-        )
+        return "\n\n".join(s for s in sections if s and s.strip())
 
     # --- artifacts ------------------------------------------------------------------
 
