@@ -446,6 +446,53 @@ def _mirror_upstream(target_dir: Path, upstream: dict[str, str]) -> dict[str, st
     return local
 
 
+def _clip_memory(memory_md: str) -> str:
+    """滚动记忆的超预算裁剪：保留头部基线 + 尾部最新，中间折叠成一行提示。
+
+    为什么不能直接 ``[:N]``：``append_memory`` 只在尾部追加，最新决策在最末；
+    硬截断会把最新的决策砍掉、只留最早的上下文，等于注入了一份过时记忆
+    （实测某任务 memory.md 7.8KB / 139 行，最后几段才是当前阶段的约束）。
+
+    阈值来自 ``prompt_memory_max_chars``（默认 6000 字符 ≈ 1500 tokens）。
+    """
+    from sortie_deck.settings import settings
+
+    limit = int(getattr(settings, "prompt_memory_max_chars", 6000) or 0)
+    text = memory_md or ""
+    if limit <= 0 or len(text) <= limit:
+        return text
+    head = text[: limit // 3]
+    tail = text[-(limit - limit // 3) :]
+    # 尽量切在段落边界，避免半句话
+    cut = head.rfind("\n## ")
+    if cut > len(head) // 2:
+        head = head[:cut]
+    start = tail.find("\n## ")
+    if 0 <= start < len(tail) // 2:
+        tail = tail[start:]
+    return f"{head}\n\n[... 中间 {(len(text) - len(head) - len(tail)) // 1000}K 字符已折叠，完整内容见 memory.md ...]\n\n{tail}"
+
+
+def _clip_bound_file(content: str, name: str) -> str:
+    """绑定文件的超预算裁剪：保留开头（通常是目标/约束）+ 结尾（结论/变更）。
+
+    与记忆不同，绑定文件（prd.md / plan.md）的信息密度前重后轻，但结尾常有
+    结论与修订记录，所以两头都留。阈值 ``prompt_bound_file_max_chars``（默认 6000）。
+    """
+    from sortie_deck.settings import settings
+
+    limit = int(getattr(settings, "prompt_bound_file_max_chars", 6000) or 0)
+    text = content or ""
+    if limit <= 0 or len(text) <= limit:
+        return text
+    head = text[: limit * 2 // 3]
+    tail = text[-(limit // 3) :]
+    return (
+        f"{head}\n\n[... 中间 {len(text) - len(head) - len(tail)} 字符已省略，"
+        f"需要细节时用 Read 打开 `{name}` ...]\n\n{tail}"
+    )
+
+
 def _strict_contract_stage(stage: str) -> bool:
     """该阶段缺契约文件是否直接判失败。
 
@@ -2613,10 +2660,17 @@ class HarnessStageExecutor:
             volatile.append(f"Upstream PRD:\n{prd}")
         memory_md = str(pack.get("memory_md") or "")
         if memory_md.strip():
-            volatile.append(f"Rolling mission memory (from bound files):\n{memory_md.strip()}")
+            # 记忆是追加式的（最新在尾部），超预算时保留「头部基线 + 尾部最新」，
+            # 而不是硬截断——硬截断会砍掉最新决策，只留早期上下文。
+            volatile.append(
+                "Rolling mission memory (from bound files):\n"
+                + _clip_memory(memory_md.strip())
+            )
         context_files = pack.get("context_files") or {}
         for name, content in context_files.items():
-            volatile.append(f"Bound file `{name}`:\n{content.strip()[:6000]}")
+            volatile.append(
+                f"Bound file `{name}`:\n" + _clip_bound_file(content.strip(), name)
+            )
         # 任务输入快照：只列路径与元数据，正文让 agent 按需 Read（动态加载）
         inputs = list(getattr(ctx, "inputs", []) or [])
         if inputs:

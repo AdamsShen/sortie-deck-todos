@@ -200,6 +200,12 @@ class Settings(BaseSettings):
     prompt_artifact_briefs: bool = True
     # 小于该字符数的产物直接内联全文，避免为小文件多付一次摘要调用
     prompt_inline_artifact_chars: int = 1200
+    # 注入 prompt 的滚动记忆上限（字符，0 = 不限）。超限时保留头部基线 + 尾部最新，
+    # 中间折叠——因为记忆是追加式的，最新决策在尾部，硬截断会注入过时内容。
+    prompt_memory_max_chars: int = 6000
+    # 单个绑定文件（prd.md / plan.md）注入上限（字符，0 = 不限）。
+    # 超限保留开头 2/3 + 结尾 1/3：开头是目标约束，结尾常有结论与修订记录。
+    prompt_bound_file_max_chars: int = 6000
     # 单份产物摘要的 token 上限（估算口径 4 字符 ≈ 1 token）
     prompt_artifact_summary_max_tokens: int = 200
     # 单份摘要的 LLM 超时（秒）；超时/异常一律回落规则摘要，不让阶段失败

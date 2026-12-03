@@ -243,3 +243,52 @@ def test_memory_rewritten_skips_empty_and_missing_data_dir(tmp_path):
         role=RoleId("eng_web"), brief="b", artifact_dir="",
     )
     assert HarnessStageExecutor._memory_rewritten(no_dir, "# mem") is False
+
+
+# --- E · 上下文瘦身 -----------------------------------------------------------
+
+from sortie_deck.harness_providers.executor import _clip_bound_file, _clip_memory  # noqa: E402
+
+
+def test_clip_memory_keeps_head_and_tail(monkeypatch, tmp_path):
+    """超预算时保留头部基线 + 尾部最新，中间折叠。
+
+    记忆是追加式的，最新决策在尾部；硬截断会注入过时内容。
+    """
+    from sortie_deck.settings import settings
+
+    monkeypatch.setattr(settings, "prompt_memory_max_chars", 600)
+    text = "## 早期\n" + "a" * 2000 + "\n## 最新决策\n必须用 HttpOnly Cookie\n"
+
+    out = _clip_memory(text)
+
+    assert len(out) < len(text)
+    assert out.startswith("## 早期")          # 头部基线
+    assert "必须用 HttpOnly Cookie" in out     # 尾部最新
+    assert "已折叠" in out                     # 中间有明确提示，不是静默截断
+
+
+def test_clip_memory_noop_when_disabled_or_short(monkeypatch):
+    from sortie_deck.settings import settings
+
+    monkeypatch.setattr(settings, "prompt_memory_max_chars", 0)
+    long_text = "x" * 9000
+    assert _clip_memory(long_text) == long_text  # 0 = 不限
+
+    monkeypatch.setattr(settings, "prompt_memory_max_chars", 6000)
+    assert _clip_memory("short") == "short"
+
+
+def test_clip_bound_file_keeps_both_ends(monkeypatch):
+    """绑定文件开头是目标约束、结尾是结论，两头都保留。"""
+    from sortie_deck.settings import settings
+
+    monkeypatch.setattr(settings, "prompt_bound_file_max_chars", 300)
+    text = "目标：实现登录" + "m" * 3000 + "结论：已通过评审"
+
+    out = _clip_bound_file(text, "prd.md")
+
+    assert len(out) < len(text)
+    assert out.startswith("目标：实现登录")
+    assert out.endswith("结论：已通过评审")
+    assert "prd.md" in out  # 提示文件名，便于 agent 按需 Read
