@@ -1800,6 +1800,13 @@ def build_graph_from_template(
                         "duration_mono_ms": int(
                             (time.monotonic() - metric_started_mono) * 1000
                         ),
+                        # prompt cache 命中量：不落库的话，事后想复盘「缓存到底省了多少」
+                        # 只能翻日志。这是 T1 观测的持久化落点。
+                        **(
+                            {"cache": (result_meta.get("context") or {}).get("cache")}
+                            if (result_meta.get("context") or {}).get("cache")
+                            else {}
+                        ),
                     },
                 )
             except Exception:  # noqa: BLE001 — 指标是旁路
