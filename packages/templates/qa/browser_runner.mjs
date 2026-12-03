@@ -33,6 +33,41 @@ class RunnerError extends Error {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// CDP 端点的 HTTP 超时：本地回环正常在毫秒级返回，5s 还没响应就是 Chrome 死了。
+// 这个值存在的意义是「快速失败」——没有它，一次 QA 会因为 Chrome 崩溃白等 8 分钟。
+const CDP_HTTP_TIMEOUT_MS = 5000;
+
+// 全局子进程登记表：异常路径与控制信号都要能杀掉它们。
+// 没有这张表时，runner 被外部超时杀掉会留下占着 8000/5173 的孤儿，
+// 下一轮拿不到端口、读到旧数据，白跑一整轮（实测发生过）。
+const LIVE_CHILDREN = new Set();
+
+function registerChild(child) {
+  if (!child) return child;
+  LIVE_CHILDREN.add(child);
+  child.once("exit", () => LIVE_CHILDREN.delete(child));
+  return child;
+}
+
+function killAllChildren() {
+  for (const child of [...LIVE_CHILDREN]) {
+    try {
+      killTree(child);
+    } catch {
+      /* 已经退出 */
+    }
+    LIVE_CHILDREN.delete(child);
+  }
+}
+
+// 被 Ctrl-C / 外部 timeout 杀掉时，先把子进程清干净再退出
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(sig, () => {
+    killAllChildren();
+    process.exit(130);
+  });
+}
+
 // 用例白名单：只认 test_cases.md 里出现过的 TC-xxx-n 编号。
 // 没有用例文件时返回空集合（不限制），保持手工调试可用。
 function loadAllowedCases(cfg) {
@@ -151,7 +186,9 @@ function killTree(child) {
 }
 
 function startServer(cmd) {
-  const child = spawn(cmd, { shell: true, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const child = registerChild(
+    spawn(cmd, { shell: true, detached: true, stdio: ["ignore", "pipe", "pipe"] }),
+  );
   let log = "";
   const append = (buf) => {
     log += buf.toString();
@@ -489,15 +526,31 @@ async function withBrowser(cfg, fn) {
   if (typeof process.getuid === "function" && process.getuid() === 0) {
     args.unshift("--no-sandbox", "--disable-dev-shm-usage");
   }
-  const child = spawn(bin, args, { detached: true, stdio: "ignore" });
+  const child = registerChild(spawn(bin, args, { detached: true, stdio: "ignore" }));
   const port = await waitDevToolsPort(profile, 20000);
   let target;
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" });
+    // CDP 端点必须带超时：Chrome 可能刚写完 DevToolsActivePort 就崩溃
+    // （沙箱初始化失败时正是这样），不带超时会让整个 runner 无限挂起。
+    // 实测一次 QA 因此白等 8 分钟才被外部超时打断。
+    const res = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, {
+      method: "PUT",
+      signal: AbortSignal.timeout(CDP_HTTP_TIMEOUT_MS),
+    });
     target = await res.json();
   } catch {
-    const res = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`);
-    target = await res.json();
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, {
+        signal: AbortSignal.timeout(CDP_HTTP_TIMEOUT_MS),
+      });
+      target = await res.json();
+    } catch (err) {
+      // 走到这里说明 DevTools 端口通了但拿不到 target：Chrome 已死或未就绪
+      killTree(child);
+      throw new RunnerError("browser_unavailable", "Chrome DevTools 端点无响应", {
+        cause: String(err && err.message ? err.message : err),
+      });
+    }
   }
   const cdp = await CDP.connect(target.webSocketDebuggerUrl);
   try {
@@ -511,6 +564,7 @@ async function withBrowser(cfg, fn) {
   } finally {
     cdp.close();
     killTree(child);
+    LIVE_CHILDREN.delete(child);
     // Chrome 退出时还在写 profile，立刻删会 ENOTEMPTY；清理失败不影响结果
     await sleep(300);
     try {
@@ -596,6 +650,9 @@ async function main() {
     return payload.ok ? 0 : 1;
   } finally {
     killTree(server);
+    LIVE_CHILDREN.delete(server);
+    // 兜底：任何路径退出都不留孤儿进程占着端口
+    killAllChildren();
   }
 }
 
