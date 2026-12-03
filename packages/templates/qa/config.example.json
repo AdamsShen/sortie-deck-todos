@@ -5,16 +5,26 @@
   "timeout_sec": 120,
   "max_runs": 5,
   "cases_file": ".upstream/test_cases.md",
-  "viewport": { "width": 1280, "height": 800 },
+  "viewport": {
+    "width": 1280,
+    "height": 800
+  },
+  "chrome_no_sandbox": false,
   "scenarios": [
     {
       "name": "首页渲染",
       "case_id": "TC-S-01",
       "path": "/",
       "steps": [
-        { "expect_visible": "#auth-view" },
-        { "expect_hidden": "#game-view" },
-        { "screenshot": "01-home.png" }
+        {
+          "expect_visible": "#auth-view"
+        },
+        {
+          "expect_hidden": "#game-view"
+        },
+        {
+          "screenshot": "01-home.png"
+        }
       ]
     },
     {
@@ -22,14 +32,36 @@
       "case_id": "TC-C-01",
       "path": "/",
       "steps": [
-        { "type": { "selector": "input[name=username]", "text": "qa_user" } },
-        { "type": { "selector": "input[name=password]", "text": "qa_pass123" } },
-        { "click": "button[type=submit]" },
-        { "wait_ms": 500 },
-        { "expect_visible": "#game-view" },
-        { "expect_hidden": "#auth-view" },
-        { "key": "ArrowUp" },
-        { "screenshot": "02-game.png" }
+        {
+          "type": {
+            "selector": "input[name=username]",
+            "text": "qa_user"
+          }
+        },
+        {
+          "type": {
+            "selector": "input[name=password]",
+            "text": "qa_pass123"
+          }
+        },
+        {
+          "click": "button[type=submit]"
+        },
+        {
+          "wait_ms": 500
+        },
+        {
+          "expect_visible": "#game-view"
+        },
+        {
+          "expect_hidden": "#auth-view"
+        },
+        {
+          "key": "ArrowUp"
+        },
+        {
+          "screenshot": "02-game.png"
+        }
       ]
     }
   ]

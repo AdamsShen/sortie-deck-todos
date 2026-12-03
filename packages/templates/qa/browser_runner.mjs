@@ -526,13 +526,51 @@ async function withBrowser(cfg, fn) {
   if (typeof process.getuid === "function" && process.getuid() === 0) {
     args.unshift("--no-sandbox", "--disable-dev-shm-usage");
   }
-  const child = registerChild(spawn(bin, args, { detached: true, stdio: "ignore" }));
+  // 配置级逃生口：某些受限环境（macOS seatbelt / 容器 seccomp）下 Chrome 的
+  // 子进程沙箱初始化失败会打印 "sandbox initialization failed"，实测多数情况下
+  // 不影响 CDP，但个别环境会直接崩。允许 qa.config.json 显式指定，不默认开。
+  if (cfg.chrome_no_sandbox) {
+    args.unshift("--no-sandbox", "--disable-dev-shm-usage");
+  }
+
+  // Chrome 的 stderr 必须留证：stdio:"ignore" 会把 "sandbox initialization failed"
+  // 这类唯一线索丢掉，出问题时只能猜。只留末尾若干行，避免刷屏。
+  const chromeStderr = [];
+  const child = registerChild(
+    spawn(bin, args, {
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    }),
+  );
+  const collect = (buf) => {
+    const text = buf.toString();
+    chromeStderr.push(text);
+    // 按行保留末尾 60 行，够定位又不至于把结果文件撑大
+    while (chromeStderr.join("").split("\n").length > 60) chromeStderr.shift();
+  };
+  child.stdout?.on("data", collect);
+  child.stderr?.on("data", collect);
+
+  // Chrome 秒退要立刻报，不要等到 fetch 超时：exitCode 在 waitDevToolsPort
+  // 期间就可能变成非 null，那时 DevToolsActivePort 即使写出来了也不能用。
+  let chromeExit = null;
+  child.on("exit", (code, signal) => {
+    chromeExit = { code, signal };
+  });
+  const chromeLog = () => chromeStderr.join("").slice(-4000);
+
   const port = await waitDevToolsPort(profile, 20000);
+  if (chromeExit !== null) {
+    killTree(child);
+    throw new RunnerError("browser_unavailable", "Chrome 启动后立即退出", {
+      exit: chromeExit,
+      chrome_stderr: chromeLog(),
+    });
+  }
   let target;
   try {
-    // CDP 端点必须带超时：Chrome 可能刚写完 DevToolsActivePort 就崩溃
-    // （沙箱初始化失败时正是这样），不带超时会让整个 runner 无限挂起。
-    // 实测一次 QA 因此白等 8 分钟才被外部超时打断。
+    // CDP 端点必须带超时：Chrome 可能刚写完 DevToolsActivePort 就崩溃，
+    // 不带超时会让整个 runner 无限挂起（实测一次 QA 因此白等 8 分钟）。
     const res = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, {
       method: "PUT",
       signal: AbortSignal.timeout(CDP_HTTP_TIMEOUT_MS),
@@ -545,10 +583,13 @@ async function withBrowser(cfg, fn) {
       });
       target = await res.json();
     } catch (err) {
-      // 走到这里说明 DevTools 端口通了但拿不到 target：Chrome 已死或未就绪
+      // 走到这里说明 DevTools 端口通了但拿不到 target：Chrome 已死或未就绪。
+      // 把它的 stderr 一起带出去，下次不用再靠猜。
       killTree(child);
       throw new RunnerError("browser_unavailable", "Chrome DevTools 端点无响应", {
         cause: String(err && err.message ? err.message : err),
+        exit: chromeExit,
+        chrome_stderr: chromeLog(),
       });
     }
   }
