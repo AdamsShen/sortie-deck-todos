@@ -96,6 +96,12 @@ async def _maybe_publish(
 _SALVAGE_SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "dist", "build", "repos"})
 _SALVAGE_MAX_DEPTH = 2
 
+# 阶段入口工具箱召回的**单路**超时（秒）。recall() 在 backend=weknora 时是同步
+# httpx（向量+BM25+rerank），客户端超时是 10s；这里压到 3s 是因为：
+# 召回只是「本阶段可挂哪些工具」的增强项，拿不到就退回已绑定工具，不值得为它
+# 拖住阶段入口。多路之间是并发关系，所以总等待≈单路上限而非累加。
+_STAGE_RECALL_TIMEOUT = 3.0
+
 # 过程文件：回复全文 / 上下游沟通记录 / 工具审计。属于排查材料而非交付物，
 # 落到 missions/<id>/logs/<stage>/，不进对用户展示的产物目录。
 _PROCESS_ARTIFACT_NAMES = frozenset(
@@ -819,20 +825,35 @@ async def run_stage_recall(
     outcome = StageRecallOutcome()
     if not switch or store is None:
         return outcome
+    # recall() 在 backend=weknora 时是**同步 httpx** 调用（向量+BM25+rerank，超时 10s）。
+    # 直接 await 不了，直接调用又会阻塞事件循环——而 inline 后端下多 mission 同进程
+    # 并发（orchestrator 用 create_task），一个任务召回会让其它任务与 API 一起停摆。
+    # 所以：挪进线程池 + 单路超时，多路并发。
+    wait = [str(q).strip() for q in queries if str(q or "").strip()]
     merged: dict[str, tuple[Any, float]] = {}
-    for query in queries:
-        if not str(query or "").strip():
-            continue
-        try:
-            rows = recall(store, query=query, limit=SEARCH_TOP_K, allowed_ids=allowed_ids)
-        except Exception as exc:  # noqa: BLE001 — 单路召回失败降级跳过，不中断阶段
-            logging.getLogger(__name__).warning(
-                "stage recall failed (stage=%s query=%r): %s", stage, query[:80], exc
-            )
-            continue
-        for item, score in rows:
-            if item.id not in merged or score > merged[item.id][1]:
-                merged[item.id] = (item, score)
+    if wait:
+        results = await asyncio.gather(
+            *(
+                asyncio.wait_for(
+                    asyncio.to_thread(
+                        recall, store, query=q, limit=SEARCH_TOP_K, allowed_ids=allowed_ids
+                    ),
+                    timeout=_STAGE_RECALL_TIMEOUT,
+                )
+                for q in wait
+            ),
+            return_exceptions=True,
+        )
+        for query, result in zip(wait, results):
+            if isinstance(result, BaseException):
+                # 单路超时/失败只丢这一路：召回是增强项，不能中断阶段
+                logging.getLogger(__name__).warning(
+                    "stage recall failed (stage=%s query=%r): %s", stage, query[:80], result
+                )
+                continue
+            for item, score in result:
+                if item.id not in merged or score > merged[item.id][1]:
+                    merged[item.id] = (item, score)
     exclude = set(bound_ids or set()) | set(floated_ids or set())
     notes: list[str] = []
     for item, score in sorted(merged.values(), key=lambda pair: pair[1], reverse=True):
